@@ -38,7 +38,11 @@ def main():
         edges = {}
         for c3 in STATE_INFO["county_fips3"]:
             c5 = SOURCES["state"]["fips"] + c3
-            r = shapefile.Reader(str(dl_file(f"addrfeat/tl_2026_{c5}_addrfeat.zip")))
+            path = dl_file(f"addrfeat/tl_2026_{c5}_addrfeat.zip")
+            try:
+                r = shapefile.Reader(str(path))
+            except Exception as e:
+                raise RuntimeError(f"{path.name} cannot be read: {e}") from e
             fields = [f[0] for f in r.fields[1:]]
             rows = []
             for sr in r.iterShapeRecords():

@@ -5,6 +5,9 @@
 Files land in data/addresses/download/. Each file's size and SHA-256 are written
 to packbuilder/addresses/sources.lock.json; when a lock entry exists, a
 re-download that does not match it fails loudly (upstream changed the file).
+A download is kept only when it has the length the server announced and, if its name ends in .zip,
+is a readable zip (every member's CRC); otherwise it is tried again like a network error. A .zip left
+in the download folder by an earlier run that fails that test is deleted and fetched again.
 The NAD text file (8.5 GB) is fetched with up to 4 parallel HTTP range
 requests into part files, so an interrupted download resumes.
 
@@ -25,6 +28,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 from common import (DL, HERE, MAX_THREADS, REPORTS, SOURCES, STATE_INFO, USER_AGENT, Step, dl_file, file_mb, rel,
@@ -85,16 +89,41 @@ def http_size(url: str) -> int:
         return int(r.headers.get("Content-Length", "0"))
 
 
+def zip_fault(path: Path) -> str | None:
+    """Why a file named *.zip is not a readable zip (None: it is one, every member's CRC checked)."""
+    if not zipfile.is_zipfile(path):
+        with open(path, "rb") as f:
+            head = "".join(chr(b) if 32 <= b < 127 else "." for b in f.read(60))
+        return f'not a zip file, it starts with "{head}"'
+    try:
+        with zipfile.ZipFile(path) as z:
+            bad = z.testzip()
+    except Exception as e:  # a damaged zip fails in several ways (BadZipFile, zlib.error, EOFError)
+        return f"damaged zip file ({e})"
+    return None if bad is None else f"damaged zip file (member {bad!r} fails its CRC check)"
+
+
 def fetch_simple(url: str, dest: Path, retries: int = 4, counts: CensusCounts | None = None) -> None:
     tmp = dest.with_name(dest.name + ".part")
     start = time.time()
+    last = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=UA)
             with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
                 shutil.copyfileobj(r, f, 1 << 20)
+                announced = r.headers.get("Content-Length")
+            # http.client ends a body cut short without an error, and an error page can come with status 200
+            got = tmp.stat().st_size
+            if announced is not None and got != int(announced):
+                raise ValueError(f"{got} bytes arrived but the server announced {announced}")
+            fault = zip_fault(tmp) if dest.name.endswith(".zip") else None
+            if fault:
+                raise ValueError(fault)
             tmp.replace(dest)
-        except Exception as e:  # network hiccups: retry
+        except Exception as e:  # network hiccups, a cut-off or wrong file: retry
+            last = e
+            tmp.unlink(missing_ok=True)
             print(f"  retry {attempt + 1} for {dest.name}: {e}", flush=True)
             time.sleep(5 * (attempt + 1))
             continue
@@ -103,7 +132,7 @@ def fetch_simple(url: str, dest: Path, retries: int = 4, counts: CensusCounts | 
         return
     if counts is not None:
         counts.add(url, start, retries, None)
-    raise RuntimeError(f"failed to download {url}")
+    raise RuntimeError(f"failed to download {url}: {last}")
 
 
 def fetch_ranged(url: str, dest: Path, parallel: int, chunk_mb: int = 256) -> None:
@@ -174,6 +203,19 @@ def jobs(skip_nad: bool, only: str | None, info: dict = STATE_INFO):
     return out
 
 
+def missing(dest: Path) -> bool:
+    """Whether a small file must be fetched: it is not on disk, or it is a .zip in this run's download
+    folder that is not a readable zip (cut short or an error page, from an earlier run), which is then
+    deleted. A file of BEAMLINE_ADDR_INPUTS is only read: kept as it is."""
+    if not dest.exists():
+        return True
+    fault = zip_fault(dest) if dest.name.endswith(".zip") and dest.is_relative_to(DL) else None
+    if fault:
+        print(f"  {dest.name}: {fault}; deleted, fetching it again", flush=True)
+        dest.unlink()
+    return bool(fault)
+
+
 def download(st: Step, counts: CensusCounts) -> None:
     """The step: every file of the state not yet on disk, then the lock entries and the metrics."""
     with st:
@@ -181,7 +223,7 @@ def download(st: Step, counts: CensusCounts) -> None:
         (DL / "addrfeat").mkdir(parents=True, exist_ok=True)
         todo = jobs(st.args.skip_nad, st.args.only)
         t0 = time.time()
-        small = [j for j in todo if j[3] == 1 and not j[2].exists()]
+        small = [j for j in todo if j[3] == 1 and missing(j[2])]
 
         def run_small(j):
             key, url, dest, _ = j
