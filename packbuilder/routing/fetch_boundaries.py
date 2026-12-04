@@ -7,18 +7,20 @@ way member ... degenerate and will be skipped", so tiles got no country code
 and no PA state code.
 
 What: one query per relation (with all member ways and nodes) for the country
-plus PA, OH and their neighbouring states. First choice is an Overpass API
-"attic" query ([date:...]) *as of the extract's own replication timestamp*, so
-the boundaries match the snapshot the rest of the pack is built from. If
+plus every state of the state table (packbuilder/states/states.json, its
+`osm_relation`): 52 relations. First choice is an Overpass API "attic" query
+([date:...]) *as of the map time*, the extracts' own replication timestamp, so
+the boundaries match the snapshot the rest of the pack is built from. The map
+time is given on the command line (2026-11-29T21:20:59Z), or read from the
+header of the extract named there instead. If
 Overpass is down (it returned 502/504 for a whole afternoon on 2026-11-15),
 the main OSM API's relation/{id}/full call is used instead; that is current
 data, so each part records the newest element timestamp and whether anything
 changed after the snapshot. Each XML result is converted to PBF with pyosmium
 and the pieces are merged (merge_osm.py drops the shared border ways/nodes).
-Data: OpenStreetMap, ODbL 1.0. For a whole-US build, build admins from the US
-extract itself plus these relations, or from a boundary-filtered planet.
+Data: OpenStreetMap, ODbL 1.0.
 
-usage: python fetch_boundaries.py OUT.osm.pbf SNAPSHOT_PBF [auto|overpass|osmapi]
+usage: python fetch_boundaries.py OUT.osm.pbf MAP_TIME|SNAPSHOT_PBF [auto|overpass|osmapi]
 """
 from __future__ import annotations
 
@@ -28,20 +30,23 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 import osmium
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import graph_states  # noqa: E402
 import merge_osm  # noqa: E402
 
 OVERPASS = "https://overpass-api.de/api/interpreter"
-RELATIONS = {
-    162109: "Pennsylvania", 162061: "Ohio",
-    61320: "New York", 224951: "New Jersey", 162110: "Delaware", 162112: "Maryland",
-    162068: "West Virginia", 161655: "Kentucky", 161816: "Indiana", 165789: "Michigan",
-    148838: "United States",
-}
+RELATIONS = graph_states.boundary_relations(graph_states.state_table())
+
+
+def map_time(arg: str) -> str:
+    """The map time: [arg] itself when it is one (2026-11-29T21:20:59Z), else the replication timestamp
+    in the header of the extract [arg] names."""
+    return arg if graph_states.is_map_time(arg) else snapshot_timestamp(Path(arg))
 
 
 def snapshot_timestamp(pbf: Path) -> str:
@@ -116,8 +121,9 @@ def _sorted_pbf(xml: Path, pbf: Path) -> dict:
     return {"objects": counts, "newest_element": newest}
 
 
-def fetch(out: Path, snapshot_pbf: Path, source: str = "auto") -> dict:
-    ts = snapshot_timestamp(snapshot_pbf)
+def fetch(out: Path, when: str, source: str = "auto") -> dict:
+    """The boundary relations at the map time [when] (map_time) into [out]."""
+    ts = map_time(when)
     parts_dir = out.parent / (out.name.split(".")[0] + "-parts")
     parts_dir.mkdir(parents=True, exist_ok=True)
     pbfs, info = [], {}
@@ -153,7 +159,9 @@ def fetch(out: Path, snapshot_pbf: Path, source: str = "auto") -> dict:
     missing = [RELATIONS[r] for r in RELATIONS if r not in rel_ids]
     if missing:
         raise RuntimeError(f"boundary result lacks relations: {missing}")
-    return {"snapshot_timestamp": ts, "relations": list(RELATIONS.values()),
+    # how many relations came from Overpass at the map time, how many from the OSM API's current data
+    sources = dict(Counter(m["source"] for m in info.values()))
+    return {"snapshot_timestamp": ts, "relations": list(RELATIONS.values()), "sources": sources,
             "per_relation": info, "merged": merged}
 
 
@@ -163,4 +171,4 @@ def C_save(path: Path, obj) -> None:
 
 if __name__ == "__main__":
     src = sys.argv[3] if len(sys.argv) > 3 else "auto"
-    print(json.dumps(fetch(Path(sys.argv[1]), Path(sys.argv[2]), src), indent=1))
+    print(json.dumps(fetch(Path(sys.argv[1]), sys.argv[2], src), indent=1))

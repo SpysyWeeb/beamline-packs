@@ -1,4 +1,5 @@
-"""Small geometry helpers (build time): point-in-polygon on many points,
+"""Small geometry helpers (build time): point-in-polygon on many points, the
+counties and municipalities of a state and the locality of each point,
 distances, .poly files."""
 from __future__ import annotations
 
@@ -64,6 +65,60 @@ def assign_points(xs: np.ndarray, ys: np.ndarray, polys, cell: float = 0.05) -> 
         inside = shapely.contains_xy(poly, xs[cand], ys[cand])
         res[cand[inside]] = pi
     return res
+
+
+def admin_areas(boundaries, geoms, state_poly) -> tuple[list[int], list[int]]:
+    """The counties (admin_level 6) and municipalities (admin_level 8; 7 when the state has no level 8
+    at all) of a state: the indexes into boundaries / geoms of the named administrative boundaries
+    whose representative point lies in state_poly. Either list may be empty (the District of Columbia
+    has neither)."""
+    def inside_state(g) -> bool:
+        return state_poly.contains(g.representative_point())
+
+    county_idx = [i for i, b in enumerate(boundaries) if b["tags"].get("boundary") == "administrative"
+                  and b["tags"].get("admin_level") == "6" and b["tags"].get("name") and inside_state(geoms[i])]
+    muni_idx = [i for i, b in enumerate(boundaries) if b["tags"].get("boundary") == "administrative"
+                and b["tags"].get("admin_level") == "8" and b["tags"].get("name") and inside_state(geoms[i])]
+    if not muni_idx:
+        muni_idx = [i for i, b in enumerate(boundaries) if b["tags"].get("admin_level") == "7"
+                    and b["tags"].get("name") and inside_state(geoms[i])]
+    return county_idx, muni_idx
+
+
+def only_in_state(xs, ys, m, c, state_poly) -> np.ndarray:
+    """True for each point that lies in no municipality (m < 0) and no county (c < 0) but inside the
+    state's outline: such a point is kept with no municipality and no county. Only those points are
+    tested against the outline."""
+    res = np.zeros(len(xs), dtype=bool)
+    free = (m < 0) & (c < 0)
+    if free.any():
+        res[free] = shapely.contains_xy(state_poly, xs[free], ys[free])
+    return res
+
+
+def locality_codes(m, c, only, n_muni: int, n_county: int) -> tuple[np.ndarray, int]:
+    """One locality code per point and the number of codes: the point's municipality (0 .. n_muni - 1),
+    else its county (n_muni + 1 + the county's index), else, where only is True, the code of "only in
+    the state" (n_muni + 1 + n_county), else -1 (outside the state)."""
+    nm = n_muni + 1
+    loc = np.where(m >= 0, m, np.where(c >= 0, nm + c, np.where(only, nm + n_county, -1))).astype(np.int64)
+    return loc, nm + n_county + 1
+
+
+def way_portions(widx: np.ndarray, loc: np.ndarray, n_codes: int):
+    """The vertices with a locality (loc >= 0) cut into portions of one way in one locality: their
+    indexes ordered by way, locality and position, and the start and the end of each portion in that
+    order. No such vertex: no portion."""
+    kidx = np.flatnonzero(loc >= 0)
+    # n_codes is above every code, so this orders by way, then locality (and keeps the vertex order)
+    comp = widx[kidx].astype(np.int64) * n_codes + loc[kidx]
+    order = np.argsort(comp, kind="stable")
+    sidx = kidx[order]
+    if not len(sidx):
+        none = np.zeros(0, dtype=np.int64)
+        return sidx, none, none
+    bnd = np.flatnonzero(np.diff(comp[order])) + 1
+    return sidx, np.concatenate([[0], bnd]), np.concatenate([bnd, [len(sidx)]])
 
 
 def read_poly(path: str):

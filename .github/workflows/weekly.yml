@@ -1,4 +1,20 @@
-# The weekly build of the state packs (README, "How the weekly build works").
+# The weekly build of the state packs (README, "How the weekly build works"), as a chain of jobs on
+# GitHub's free ubuntu-24.04 machines:
+#   plan          the run's states, the OpenStreetMap day of their Geofabrik files, the fetch shards, the
+#                 packs' creation time and whether this run publishes (build/matrix.py plan)
+#   fetch1..4     each state's dated extract, its .md5 and its .poly from Geofabrik (build/fetch.py): at
+#                 most 8 states a machine, at most 4 machines at once; a state the level could not fetch
+#                 (Geofabrik refused the machine, the file was not there, a download failed) is tried
+#                 again by the next level on a fresh machine; each fetched state travels as extract-<state>
+#   ready         which states have an extract, and why the others have none (build/matrix.py ready)
+#   inputs        the shared inputs and Mapd's program, made once for all the state jobs
+#   routing       one routing graph of every fetched state, cut into one routing pack per state
+#   state         one job per state (at most 8 at once): map, search, house numbers, the pack, its
+#                 checks and its site, with the routing pack of the routing job
+#   publish       only on main, on the schedule or with "publish" ticked: releases and catalogs (the
+#                 only job whose token can write)
+#   dry-publish   every other run: the same decisions into a folder, with a token that can only read
+# A state that is not fetched, not cut or whose job fails keeps last week's pack.
 # Mondays 09:17 UTC = 4:17 AM US Eastern Standard Time (5:17 AM in summer time); GitHub's cron is UTC
 # only, and a minute past the hour avoids the top-of-the-hour queue. Plus the "Run workflow" button.
 name: Weekly packs
@@ -9,43 +25,619 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Publish the packs when every check passes (off: build and check only)"
+        description: "Publish the packs that pass (only on main; off: a dry run that writes nothing)"
         type: boolean
-        default: true
+        default: false
       allow_smaller:
         description: "Allow a pack much smaller than the published one (a deliberate change)"
         type: boolean
         default: false
       states:
-        description: "Only these states, comma-separated (e.g. ca for a trial); empty: the config's list"
+        description: "Only these states, comma-separated (e.g. pa,oh); empty: the config's list. Publishing takes the config's list only"
+        type: string
+        default: ""
+      osm_date:
+        description: "The day of the Geofabrik files, YYMMDD (at most 7 days back); empty: chosen by looking. Only with publish off: a publishing run chooses its own day"
+        type: string
+        default: ""
+      stop_after:
+        description: "Empty, or 'routing' to end the run after the routing job (no state jobs; not when publishing)"
         type: string
         default: ""
 
 permissions:
-  contents: write   # releases only; the workflow's own GITHUB_TOKEN, no other secret
+  contents: read   # the run reads releases (the inputs store, the published catalog); only publish writes
+  actions: read
 
 concurrency:
-  group: weekly-packs
+  group: ${{ github.ref == 'refs/heads/main' && 'weekly-packs' || format('packs-trial-{0}', github.ref_name) }}
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash   # with -e and -o pipefail
+
 jobs:
-  build:
-    # Repository variable PACKS_RUNNER: unset or "github" = GitHub's ubuntu-24.04 runner (2 cores and
-    # 7 GB in a private repository); "self-hosted" = a self-hosted Linux runner labelled beamline-packs.
-    runs-on: ${{ vars.PACKS_RUNNER == 'self-hosted' && fromJSON('["self-hosted", "linux", "x64", "beamline-packs"]') || 'ubuntu-24.04' }}
-    timeout-minutes: 345
-    env:
-      GH_TOKEN: ${{ github.token }}
-      PYTHONUNBUFFERED: "1"
-      BEAMLINE_STATES: ${{ inputs.states || '' }}
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      states: ${{ steps.plan.outputs.states }}
+      fetch_shards: ${{ steps.plan.outputs.fetch_shards }}
+      osm_date: ${{ steps.plan.outputs.osm_date }}
+      created_utc: ${{ steps.plan.outputs.created_utc }}
+      publishing: ${{ steps.plan.outputs.publishing }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Privacy scan (required)
         run: python3 build/privacy_scan.py
 
-      - name: Free disk space (GitHub's runner)
-        if: runner.environment == 'github-hosted'
+      - name: The run's states, OpenStreetMap day, fetch shards and whether it publishes
+        id: plan
+        env:
+          DISPATCH_PUBLISH: ${{ inputs.publish }}
+          DISPATCH_STATES: ${{ inputs.states }}
+          DISPATCH_OSM_DATE: ${{ inputs.osm_date }}
+          DISPATCH_STOP_AFTER: ${{ inputs.stop_after }}
+        run: python3 build/matrix.py plan
+
+  fetch1:
+    # Level 1: each shard of at most 8 states on a machine of its own, at most 4 machines at once.
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.fetch_shards) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Fetch the shard's states from Geofabrik
+        id: fetch
+        env:
+          STATES: ${{ needs.plan.outputs.states }}
+          OSM_DATE: ${{ needs.plan.outputs.osm_date }}
+          SHARD: ${{ matrix.shard }}
+        run: python3 build/fetch.py --level 1 --shard "$SHARD" --states "$STATES" --osm-date "$OSM_DATE" --have data/in/fetched --out data/osm/out
+
+      # One upload step per slot of the shard: the state fetched into slot k at this level (output sk)
+      # travels as its own artifact extract-<state>, kept for two days (the last state jobs of a large
+      # run can start most of a day after this upload).
+      - name: Hand on the state of slot 0
+        if: ${{ always() && steps.fetch.outputs.s0 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s0 }}
+          path: data/osm/out/0/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 1
+        if: ${{ always() && steps.fetch.outputs.s1 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s1 }}
+          path: data/osm/out/1/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 2
+        if: ${{ always() && steps.fetch.outputs.s2 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s2 }}
+          path: data/osm/out/2/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 3
+        if: ${{ always() && steps.fetch.outputs.s3 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s3 }}
+          path: data/osm/out/3/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 4
+        if: ${{ always() && steps.fetch.outputs.s4 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s4 }}
+          path: data/osm/out/4/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 5
+        if: ${{ always() && steps.fetch.outputs.s5 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s5 }}
+          path: data/osm/out/5/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 6
+        if: ${{ always() && steps.fetch.outputs.s6 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s6 }}
+          path: data/osm/out/6/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 7
+        if: ${{ always() && steps.fetch.outputs.s7 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s7 }}
+          path: data/osm/out/7/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on this level's report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fetched-1-${{ matrix.shard }}
+          path: data/osm/out/fetched-1-${{ matrix.shard }}.json
+          retention-days: 14
+          overwrite: true
+
+  fetch2:
+    # Level 2: the same on fresh machines, for the states no earlier level fetched (a refused
+    # machine, a file not there yet, a failed download); a shard with none left ends in seconds.
+    needs: [plan, fetch1]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.fetch_shards) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: What the earlier levels fetched
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: fetched-*
+          path: data/in/fetched
+          merge-multiple: true
+
+      - name: Fetch the shard's states from Geofabrik
+        id: fetch
+        env:
+          STATES: ${{ needs.plan.outputs.states }}
+          OSM_DATE: ${{ needs.plan.outputs.osm_date }}
+          SHARD: ${{ matrix.shard }}
+        run: python3 build/fetch.py --level 2 --shard "$SHARD" --states "$STATES" --osm-date "$OSM_DATE" --have data/in/fetched --out data/osm/out
+
+      # One upload step per slot of the shard: the state fetched into slot k at this level (output sk)
+      # travels as its own artifact extract-<state>, kept for two days (the last state jobs of a large
+      # run can start most of a day after this upload).
+      - name: Hand on the state of slot 0
+        if: ${{ always() && steps.fetch.outputs.s0 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s0 }}
+          path: data/osm/out/0/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 1
+        if: ${{ always() && steps.fetch.outputs.s1 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s1 }}
+          path: data/osm/out/1/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 2
+        if: ${{ always() && steps.fetch.outputs.s2 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s2 }}
+          path: data/osm/out/2/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 3
+        if: ${{ always() && steps.fetch.outputs.s3 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s3 }}
+          path: data/osm/out/3/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 4
+        if: ${{ always() && steps.fetch.outputs.s4 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s4 }}
+          path: data/osm/out/4/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 5
+        if: ${{ always() && steps.fetch.outputs.s5 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s5 }}
+          path: data/osm/out/5/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 6
+        if: ${{ always() && steps.fetch.outputs.s6 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s6 }}
+          path: data/osm/out/6/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 7
+        if: ${{ always() && steps.fetch.outputs.s7 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s7 }}
+          path: data/osm/out/7/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on this level's report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fetched-2-${{ matrix.shard }}
+          path: data/osm/out/fetched-2-${{ matrix.shard }}.json
+          retention-days: 14
+          overwrite: true
+
+  fetch3:
+    # Level 3: the same on fresh machines, for the states no earlier level fetched (a refused
+    # machine, a file not there yet, a failed download); a shard with none left ends in seconds.
+    needs: [plan, fetch2]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.fetch_shards) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: What the earlier levels fetched
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: fetched-*
+          path: data/in/fetched
+          merge-multiple: true
+
+      - name: Fetch the shard's states from Geofabrik
+        id: fetch
+        env:
+          STATES: ${{ needs.plan.outputs.states }}
+          OSM_DATE: ${{ needs.plan.outputs.osm_date }}
+          SHARD: ${{ matrix.shard }}
+        run: python3 build/fetch.py --level 3 --shard "$SHARD" --states "$STATES" --osm-date "$OSM_DATE" --have data/in/fetched --out data/osm/out
+
+      # One upload step per slot of the shard: the state fetched into slot k at this level (output sk)
+      # travels as its own artifact extract-<state>, kept for two days (the last state jobs of a large
+      # run can start most of a day after this upload).
+      - name: Hand on the state of slot 0
+        if: ${{ always() && steps.fetch.outputs.s0 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s0 }}
+          path: data/osm/out/0/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 1
+        if: ${{ always() && steps.fetch.outputs.s1 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s1 }}
+          path: data/osm/out/1/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 2
+        if: ${{ always() && steps.fetch.outputs.s2 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s2 }}
+          path: data/osm/out/2/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 3
+        if: ${{ always() && steps.fetch.outputs.s3 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s3 }}
+          path: data/osm/out/3/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 4
+        if: ${{ always() && steps.fetch.outputs.s4 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s4 }}
+          path: data/osm/out/4/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 5
+        if: ${{ always() && steps.fetch.outputs.s5 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s5 }}
+          path: data/osm/out/5/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 6
+        if: ${{ always() && steps.fetch.outputs.s6 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s6 }}
+          path: data/osm/out/6/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 7
+        if: ${{ always() && steps.fetch.outputs.s7 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s7 }}
+          path: data/osm/out/7/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on this level's report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fetched-3-${{ matrix.shard }}
+          path: data/osm/out/fetched-3-${{ matrix.shard }}.json
+          retention-days: 14
+          overwrite: true
+
+  fetch4:
+    # Level 4: the same on fresh machines, for the states no earlier level fetched (a refused
+    # machine, a file not there yet, a failed download); a shard with none left ends in seconds.
+    needs: [plan, fetch3]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.fetch_shards) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: What the earlier levels fetched
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: fetched-*
+          path: data/in/fetched
+          merge-multiple: true
+
+      - name: Fetch the shard's states from Geofabrik
+        id: fetch
+        env:
+          STATES: ${{ needs.plan.outputs.states }}
+          OSM_DATE: ${{ needs.plan.outputs.osm_date }}
+          SHARD: ${{ matrix.shard }}
+        run: python3 build/fetch.py --level 4 --shard "$SHARD" --states "$STATES" --osm-date "$OSM_DATE" --have data/in/fetched --out data/osm/out
+
+      # One upload step per slot of the shard: the state fetched into slot k at this level (output sk)
+      # travels as its own artifact extract-<state>, kept for two days (the last state jobs of a large
+      # run can start most of a day after this upload).
+      - name: Hand on the state of slot 0
+        if: ${{ always() && steps.fetch.outputs.s0 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s0 }}
+          path: data/osm/out/0/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 1
+        if: ${{ always() && steps.fetch.outputs.s1 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s1 }}
+          path: data/osm/out/1/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 2
+        if: ${{ always() && steps.fetch.outputs.s2 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s2 }}
+          path: data/osm/out/2/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 3
+        if: ${{ always() && steps.fetch.outputs.s3 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s3 }}
+          path: data/osm/out/3/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 4
+        if: ${{ always() && steps.fetch.outputs.s4 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s4 }}
+          path: data/osm/out/4/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 5
+        if: ${{ always() && steps.fetch.outputs.s5 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s5 }}
+          path: data/osm/out/5/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 6
+        if: ${{ always() && steps.fetch.outputs.s6 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s6 }}
+          path: data/osm/out/6/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state of slot 7
+        if: ${{ always() && steps.fetch.outputs.s7 != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extract-${{ steps.fetch.outputs.s7 }}
+          path: data/osm/out/7/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on this level's report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fetched-4-${{ matrix.shard }}
+          path: data/osm/out/fetched-4-${{ matrix.shard }}.json
+          retention-days: 14
+          overwrite: true
+
+  ready:
+    needs: [plan, fetch4]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      states: ${{ steps.ready.outputs.states }}
+      include: ${{ steps.ready.outputs.include }}
+      missing: ${{ steps.ready.outputs.missing }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: The fetch levels' reports
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: fetched-*
+          path: data/in/fetched
+          merge-multiple: true
+
+      - name: The states that have an extract, and why the others have none
+        id: ready
+        env:
+          STATES: ${{ needs.plan.outputs.states }}
+          OSM_DATE: ${{ needs.plan.outputs.osm_date }}
+        run: python3 build/matrix.py ready --states "$STATES" --osm-date "$OSM_DATE" --have data/in/fetched
+
+  inputs:
+    # The shared (not per-state) inputs restored from the store and refreshed once for the whole run, and
+    # Mapd's program built once. The state jobs do not depend on this job's success: without its
+    # artifact they use the store's copies and build Mapd themselves. Not on a run that stops after
+    # routing (nothing would use it).
+    needs: plan
+    if: ${{ inputs.stop_after != 'routing' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: The token's requests left (start)
+        run: gh api rate_limit --jq .resources.core || true
+
+      - name: Free disk space
         run: |
           df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache \
@@ -53,22 +645,9 @@ jobs:
           sudo docker image prune --all --force >/dev/null 2>&1 || true
           df -h /
 
-      - name: Swap as insurance (GitHub's runner)
-        # The largest steps peak near 4.75 GiB (house numbers) and 4.6 GiB (map) resident, measured in a
-        # 6.5 GiB, 2-CPU limit; 4 GB of swap keeps a larger week from being killed on the 7 GB runner.
-        if: runner.environment == 'github-hosted'
-        run: |
-          if [ "$(swapon --show --noheadings | wc -l)" = "0" ]; then
-            sudo fallocate -l 4G /swapfile-packs && sudo chmod 600 /swapfile-packs && sudo mkswap /swapfile-packs >/dev/null && sudo swapon /swapfile-packs
-          fi
-          free -h
-
-      - name: System packages (GitHub's runner; a self-hosted runner has them already)
-        if: runner.environment == 'github-hosted'
-        # The runner's own JAVA_HOME is Java 17; the map profile needs 21 or newer, so the JDK that
-        # setup_ubuntu.sh installs is put first for the steps after this one. The script also installs
-        # what Mapd's build needs (gcc, pkg-config, zlib1g-dev: the comma files), the same on a
-        # self-hosted runner or a local machine.
+      - name: System packages
+        # The runner's own JAVA_HOME is Java 17; the map tools need 21 or newer, so the JDK that
+        # setup_ubuntu.sh installs is put first for the steps after this one.
         run: |
           sudo sh build/setup_ubuntu.sh
           JDK=/usr/lib/jvm/java-25-openjdk-amd64
@@ -77,7 +656,84 @@ jobs:
           echo "$JDK/bin" >> "$GITHUB_PATH"
 
       - name: Cache of downloaded wheels and tools
-        if: runner.environment == 'github-hosted'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/pip
+            tools/cache
+            data/map/bin
+          key: tools-${{ hashFiles('packbuilder/*/requirements.txt', 'tools/fetch_*.py', 'packbuilder/map/versions.json', 'packbuilder/map/profile/*.patch') }}
+
+      - name: Set up the builders (Mapd included)
+        run: python3 build/weekly.py setup
+
+      - name: The shared inputs
+        run: python3 build/weekly.py inputs --store-release inputs --out data/out/shared
+
+      - name: Hand on the shared inputs and Mapd's program
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: shared-inputs
+          path: data/out/shared/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+
+      - name: Keep the logs of a failed job
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: logs-inputs
+          path: data/out/logs
+          retention-days: 14
+          overwrite: true
+
+      - name: The token's requests left (end)
+        if: always()
+        run: gh api rate_limit --jq .resources.core || true
+
+  routing:
+    # One routing graph of every state that has an extract, cut into one routing pack per state. Its
+    # steps use nothing from other jobs but the extracts and the list of states.
+    needs: [plan, ready]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.ready.result == 'success' && needs.ready.outputs.states != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: The token's requests left (start)
+        run: gh api rate_limit --jq .resources.core || true
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/share/powershell /usr/share/swift /usr/local/julia* || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Swap as insurance
+        run: |
+          if [ "$(swapon --show --noheadings | wc -l)" = "0" ]; then
+            sudo fallocate -l 4G /swapfile-packs && sudo chmod 600 /swapfile-packs && sudo mkswap /swapfile-packs >/dev/null && sudo swapon /swapfile-packs
+          fi
+          free -h
+
+      - name: System packages
+        # Java for the builders' setup, and the programs the routing build needs (setup_ubuntu.sh).
+        run: |
+          sudo sh build/setup_ubuntu.sh
+          JDK=/usr/lib/jvm/java-25-openjdk-amd64
+          test -x "$JDK/bin/java"
+          echo "JAVA_HOME=$JDK" >> "$GITHUB_ENV"
+          echo "$JDK/bin" >> "$GITHUB_PATH"
+
+      - name: Cache of downloaded wheels and tools
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -89,38 +745,520 @@ jobs:
       - name: Set up the builders
         run: python3 build/weekly.py setup
 
-      - name: Build and check
-        run: python3 build/weekly.py run --store-release inputs ${{ inputs.allow_smaller && '--allow-smaller' || '' }}
+      - name: The extracts of the fetch jobs (one folder extract-<state> each)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: extract-*
+          path: data/in/extracts
 
-      - name: Publish
-        # A failed comma side never holds the phone's packs back: they and catalog.json are published,
-        # comma.json is not (the published one stays), and this step then ends as failed.
-        if: github.event_name == 'schedule' || inputs.publish
-        run: python3 build/weekly.py publish --github --store-release inputs
+      - name: Build the routing graph and cut one pack per state
+        env:
+          STATES: ${{ join(fromJSON(needs.ready.outputs.states), ',') }}
+        run: python3 build/weekly.py routing --extracts-from data/in/extracts --states "$STATES" --out data/routing/out
+
+      # The cut packs in eight artifacts: routing-<k> holds the states whose place in the list is k
+      # modulo 8 (the state job's rshard), each in <state>/, with the build's report beside them; kept
+      # two days, as the extracts.
+      - name: Hand on the routing packs of shard 0
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: routing-0
+          path: data/routing/out/0/
+          compression-level: 1
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: ignore
+
+      - name: Hand on the routing packs of shard 1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: routing-1
+          path: data/routing/out/1/
+          compression-level: 1
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: ignore
+
+      - name: Hand on the routing packs of shard 2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: routing-2
+          path: data/routing/out/2/
+          compression-level: 1
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: ignore
+
+      - name: Hand on the routing packs of shard 3
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: routing-3
+          path: data/routing/out/3/
+          compression-level: 1
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: ignore
+
+      - name: Hand on the routing packs of shard 4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: routing-4
+          path: data/routing/out/4/
+          compression-level: 1
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: ignore
+
+      - name: Hand on the routing packs of shard 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: routing-5
+          path: data/routing/out/5/
+          compression-level: 1
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: ignore
+
+      - name: Hand on the routing packs of shard 6
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: routing-6
+          path: data/routing/out/6/
+          compression-level: 1
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: ignore
+
+      - name: Hand on the routing packs of shard 7
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: routing-7
+          path: data/routing/out/7/
+          compression-level: 1
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: ignore
+
+      - name: Keep the routing build's report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: routing-report
+          path: data/out/routing-report.json
+          retention-days: 14
+          overwrite: true
+
+      - name: Keep the routing build's logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: logs-routing
+          path: data/out/logs
+          retention-days: 14
+          overwrite: true
+
+      - name: The token's requests left (end)
+        if: always()
+        run: gh api rate_limit --jq .resources.core || true
+
+  state:
+    # One job per state that has an extract. It runs when the routing job passed (without it no state
+    # has a routing pack) and the run does not stop after routing; a failed inputs job does not stop it.
+    needs: [plan, ready, inputs, routing]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.ready.result == 'success'
+      && needs.ready.outputs.states != '[]' && needs.routing.result == 'success' && inputs.stop_after != 'routing' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include: ${{ fromJSON(needs.ready.outputs.include) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: "1"
+      BEAMLINE_STATES: ${{ matrix.state }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: The token's requests left (start)
+        run: gh api rate_limit --jq .resources.core || true
+
+      - name: Privacy scan (required)
+        run: python3 build/privacy_scan.py
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/share/powershell /usr/share/swift /usr/local/julia* || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Swap as insurance
+        # The largest steps peaked near 4.75 GiB (house numbers) and 4.6 GiB (map) resident; 4 GB of swap
+        # keeps a larger state from being killed.
+        run: |
+          if [ "$(swapon --show --noheadings | wc -l)" = "0" ]; then
+            sudo fallocate -l 4G /swapfile-packs && sudo chmod 600 /swapfile-packs && sudo mkswap /swapfile-packs >/dev/null && sudo swapon /swapfile-packs
+          fi
+          free -h
+
+      - name: System packages
+        # The runner's own JAVA_HOME is Java 17; the map profile needs 21 or newer, so the JDK that
+        # setup_ubuntu.sh installs is put first for the steps after this one. The script also installs
+        # what Mapd's build needs, in case the inputs job could not hand Mapd's program on.
+        run: |
+          sudo sh build/setup_ubuntu.sh
+          JDK=/usr/lib/jvm/java-25-openjdk-amd64
+          test -x "$JDK/bin/java"
+          echo "JAVA_HOME=$JDK" >> "$GITHUB_ENV"
+          echo "$JDK/bin" >> "$GITHUB_PATH"
+
+      - name: Cache of downloaded wheels and tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/pip
+            tools/cache
+            data/map/bin
+          key: tools-${{ hashFiles('packbuilder/*/requirements.txt', 'tools/fetch_*.py', 'packbuilder/map/versions.json', 'packbuilder/map/profile/*.patch') }}
+
+      - name: The state's extract
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: extract-${{ matrix.state }}
+          path: data/in/extracts/extract-${{ matrix.state }}
+
+      - name: The routing packs of the state's shard
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: routing-${{ matrix.rshard }}
+          path: data/in/routing
+
+      - name: The shared inputs (absent when the inputs job failed; the store's copies are then used)
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: shared-inputs
+          path: data/in/shared
+
+      - name: Set up the builders (Mapd's program from the inputs job when it built one)
+        run: python3 build/weekly.py setup --mapd-from data/in/shared/mapd-tool
+
+      - name: Build and check the state's pack
+        env:
+          CREATED_UTC: ${{ needs.plan.outputs.created_utc }}
+          ALLOW_SMALLER: ${{ inputs.allow_smaller }}
+        run: |
+          args=()
+          if [ "$ALLOW_SMALLER" = "true" ]; then args+=(--allow-smaller); fi
+          python3 build/weekly.py run --store-release inputs --extracts-from data/in/extracts \
+            --routing-from data/in/routing --shared-inputs data/in/shared --created-utc "$CREATED_UTC" "${args[@]}"
+
+      - name: Hand on the state's site
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pack-${{ matrix.state }}
+          path: data/out/site/
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Hand on the state's new inputs for the store
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: inputs-${{ matrix.state }}
+          path: data/out/inputs-out/
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: ignore
 
       - name: Comma side
-        # Fails the run when the comma side failed and Publish did not run ("publish" off); after a
-        # Publish that ran, it has nothing to add.
+        # The state's site is handed on above whatever its comma side did. A failed comma side fails this
+        # job here; the publish job then keeps the state's earlier comma.json entry.
         run: python3 build/weekly.py comma-status
+
+      - name: Hand on the state's result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: result-${{ matrix.state }}
+          path: |
+            data/out/result.json
+            data/out/run.json
+            data/out/summary.md
+          retention-days: 14
+          overwrite: true
+
+      - name: Keep the logs of a failed job
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: logs-${{ matrix.state }}
+          path: |
+            data/out/logs
+            data/out/run.json
+          retention-days: 14
+          overwrite: true
+
+      - name: Disk at the end
+        if: always()
+        run: |
+          df -h / || true
+          du -sh data data/out 2>/dev/null || true
+
+      - name: The token's requests left (end)
+        if: always()
+        run: gh api rate_limit --jq .resources.core || true
+
+  publish:
+    # Only on main, only when the plan job said so (the schedule, or "publish" ticked), and only the
+    # configured states (the plan job refuses anything else). It starts when ready passed, also when
+    # nothing was fetched or the routing job failed: it then changes nothing and says why. It ends as
+    # failed when a planned state was not published. It also waits for the inputs job, whose artifact
+    # goes into the store with the published states' inputs.
+    needs: [plan, ready, inputs, routing, state]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.ready.result == 'success'
+      && needs.plan.outputs.publishing == 'yes' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: write   # releases only; the workflow's own GITHUB_TOKEN, no other secret
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: The token's requests left (start)
+        run: gh api rate_limit --jq .resources.core || true
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/share/powershell /usr/share/swift /usr/local/julia* || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      # Each of these may rightly be absent (a state without a result keeps last week's pack).
+      - name: The states' results (result-<state>/)
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: result-*
+          path: data/in/results
+
+      - name: The states' sites (pack-<state>/)
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pack-*
+          path: data/in/packs
+
+      - name: The routing build's report
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: routing-report
+          path: data/in/routing-report
+
+      - name: The states' new inputs for the store (inputs-<state>/)
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: inputs-*
+          path: data/in/inputs
+
+      - name: The shared inputs for the store
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: shared-inputs
+          path: data/in/shared
+
+      - name: The states that were not fetched, and why
+        env:
+          MISSING: ${{ needs.ready.outputs.missing }}
+        run: |
+          mkdir -p data/in
+          printf '%s\n' "$MISSING" > data/in/missing.json
+
+      - name: Gather what this run can publish
+        env:
+          PLANNED: ${{ needs.plan.outputs.states }}
+        run: python3 build/weekly.py gather --results data/in/results --packs data/in/packs --planned "$PLANNED" --routing-report data/in/routing-report/routing-report.json --missing data/in/missing.json --github
+
+      - name: Publish
+        run: python3 build/weekly.py publish --github --store-release inputs --inputs data/in/inputs --shared-inputs data/in/shared
 
       - name: Remove unpublished drafts
         if: failure()
         run: python3 build/weekly.py cleanup-drafts
 
-      - name: Measurements of a chosen-states run (time, disk, file sizes)
-        if: always() && inputs.states != ''
-        run: |
-          df -h / || true
-          du -sh data data/out 2>/dev/null || true
-          find data/out -type f -size +20M -exec ls -la {} \; 2>/dev/null | sort -k5 -n | tail -n 40 || true
-          python3 -c "import json,sys; r=json.load(open('data/out/run.json')); print(json.dumps({k: r[k] for k in r if k in ('timings','steps','extracts','memory','peak','packs','failed','comma')}, indent=1)[:20000])" || true
+      - name: The token's requests left (end)
+        if: always()
+        run: gh api rate_limit --jq .resources.core || true
 
-      - name: Keep the logs of a failed run
-        if: failure()
+      - name: Keep the publish report (the catalogs before and after, each state published or kept and why)
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: logs
+          name: publish-report
           path: |
-            data/out/logs
-            data/out/run.json
-          retention-days: 7
+            data/out/gather.json
+            data/out/before/
+            data/out/after/
+            data/out/publish-report.*
+            data/out/logs/
+          retention-days: 30
+          overwrite: true
+
+  dry-publish:
+    # Every run that does not publish (and does not stop after routing): the same decisions as publish,
+    # into a folder laid out like the releases, on the workflow's token, which can only read.
+    needs: [plan, ready, inputs, routing, state]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.ready.result == 'success'
+      && needs.plan.outputs.publishing != 'yes' && inputs.stop_after != 'routing' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: The token's requests left (start)
+        run: gh api rate_limit --jq .resources.core || true
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/share/powershell /usr/share/swift /usr/local/julia* || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      # Each of these may rightly be absent (a state without a result keeps last week's pack).
+      - name: The states' results (result-<state>/)
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: result-*
+          path: data/in/results
+
+      - name: The states' sites (pack-<state>/)
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pack-*
+          path: data/in/packs
+
+      - name: The routing build's report
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: routing-report
+          path: data/in/routing-report
+
+      - name: The states' new inputs for the store (inputs-<state>/)
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: inputs-*
+          path: data/in/inputs
+
+      - name: The shared inputs for the store
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: shared-inputs
+          path: data/in/shared
+
+      - name: The states that were not fetched, and why
+        env:
+          MISSING: ${{ needs.ready.outputs.missing }}
+        run: |
+          mkdir -p data/in
+          printf '%s\n' "$MISSING" > data/in/missing.json
+
+      - name: Gather what this run would publish (reads the published catalogs)
+        env:
+          PLANNED: ${{ needs.plan.outputs.states }}
+        run: python3 build/weekly.py gather --results data/in/results --packs data/in/packs --planned "$PLANNED" --routing-report data/in/routing-report/routing-report.json --missing data/in/missing.json --github
+
+      - name: A folder laid out like the releases now (the published catalogs, an empty folder per build they name)
+        run: python3 build/weekly.py seed-local data/out/dry --before data/out/before
+
+      - name: Publish into the folder (the packs hard-linked, not copied)
+        run: python3 build/weekly.py publish --local data/out/dry --store data/out/dry-store --inputs data/in/inputs --shared-inputs data/in/shared
+
+      # The comparisons tell, they do not fail the job: a trial of new states differs by design.
+      - name: Compare catalog.json with the published one (its shape)
+        if: ${{ !cancelled() }}
+        run: |
+          if [ ! -f data/out/before/catalog.json ]; then
+            line="catalog: not compared, nothing is published yet"
+          elif [ ! -f data/out/dry/catalog/catalog.json ]; then
+            line="catalog: not compared, the dry run made no catalog.json"
+          else
+            rc=0
+            python3 build/weekly.py compare-catalog data/out/before/catalog.json data/out/dry/catalog/catalog.json > data/out/compare-catalog.txt || rc=$?
+            cat data/out/compare-catalog.txt
+            n=$(wc -l < data/out/compare-catalog.txt)
+            if [ "$rc" = 0 ]; then
+              line="catalog: same shape"
+            elif [ "$rc" = 1 ] && [ "$n" -gt 0 ]; then
+              line="catalog: $n lines differ"
+            else
+              line="catalog: the comparison failed (exit $rc; see the log)"
+            fi
+          fi
+          echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Compare comma.json with the published one (its shape)
+        if: ${{ !cancelled() }}
+        run: |
+          if [ ! -f data/out/before/comma.json ]; then
+            line="comma: not compared, nothing is published yet"
+          elif [ ! -f data/out/dry/catalog/comma.json ]; then
+            line="comma: not compared, the dry run made no comma.json"
+          else
+            rc=0
+            python3 build/weekly.py compare-catalog data/out/before/comma.json data/out/dry/catalog/comma.json > data/out/compare-comma.txt || rc=$?
+            cat data/out/compare-comma.txt
+            n=$(wc -l < data/out/compare-comma.txt)
+            if [ "$rc" = 0 ]; then
+              line="comma: same shape"
+            elif [ "$rc" = 1 ] && [ "$n" -gt 0 ]; then
+              line="comma: $n lines differ"
+            else
+              line="comma: the comparison failed (exit $rc; see the log)"
+            fi
+          fi
+          echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: The token's requests left (end)
+        if: always()
+        run: gh api rate_limit --jq .resources.core || true
+
+      - name: Keep the dry run (the published catalogs, the folder's catalogs, the comparisons and the report)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dry-publish
+          path: |
+            data/out/gather.json
+            data/out/before/
+            data/out/dry/catalog/
+            data/out/compare-catalog.txt
+            data/out/compare-comma.txt
+            data/out/publish-report.*
+          retention-days: 14
+          overwrite: true

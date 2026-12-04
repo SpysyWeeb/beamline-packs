@@ -79,6 +79,12 @@ Rules (the same as the phone catalog's, `beamline-catalog/1`, where that has one
   file as downloaded. Both are checked.
 - A part of every pack shares its files with the phone's pack where the file is the same (`routing`,
   `search`, `addresses`): the comma downloads the very same release assets.
+- `comma.json` is written beside `catalog.json` by the same publish, but per state the two need not
+  name the same build. A state's entry may name an earlier build of that state than `catalog.json`
+  names (in a week in which the state's comma side failed, it keeps its earlier entry), and a state
+  whose comma files were never built has no entry. A build that `comma.json` names is never deleted
+  while it names it. Each entry of `comma.json` stands on its own: it names its own build and
+  files, whatever `catalog.json` names for that state.
 - `engines`: the downloader takes the entry whose `valhalla_version` equals the pack's, whose `machine`
   equals `platform.machine()` and whose `python` is `cp312`; none means "routes are not available for
   this device", the other parts still install. The wheel is fetched from `url` and checked against

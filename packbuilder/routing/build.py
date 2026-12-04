@@ -1,23 +1,28 @@
-"""Build the combined PA+OH Valhalla graph and cut per-state routing packs.
+"""Build one Valhalla graph for the states of BEAMLINE_ROUTING_STATES and cut per-state routing packs.
 
 usage (from the repo root, with the routing venv):
     .venv/routing/Scripts/python packbuilder/routing/build.py all
     .venv/routing/Scripts/python packbuilder/routing/build.py tiles --force
 
 steps, in order (each is skipped when its output exists, unless --force):
-    inputs     wait for data/osm/*.osm.pbf to match their .md5, merge PA+OH (merge_osm.py), open the
-               entrance pieces tagged as driveways (driveways.py)
+    inputs     wait for data/osm/*.osm.pbf to match their .md5, merge several states (osmium merge), open
+               the entrance pieces tagged as driveways (driveways.py); a state's extract is never deleted
     timezones  download the pinned timezone shapefile, build tz_world.sqlite (tzdb.py)
     config     write data/routing/build/valhalla.json with valhalla_build_config
-    boundaries complete US/PA/OH/neighbour boundary relations at the snapshot time (fetch_boundaries.py)
+    boundaries complete boundary relations of the US and every state of the table at the map time
+               (fetch_boundaries.py)
     admins     valhalla_build_admins on those boundaries
-    tiles      valhalla_build_tiles on the merged extract (one graph for both states)
-    packs      per-state packs with valhalla_build_extract -g (state .poly -> GeoJSON)
+    tiles      valhalla_build_tiles on the merged extract (one graph for all the states)
+    packs      per-state packs with valhalla_build_extract -g (state .poly -> GeoJSON), each state's cut
+               on its own, and the build report data/routing/packs/report.json
+    pairs      one route between the box centres of every two states whose packs share a tile, on the
+               uncut tiles, added to the report (it gates nothing)
     all        everything above
 
 environment (common.py): BEAMLINE_SNAPSHOT (YYMMDD of the extracts, default 261114),
-BEAMLINE_ROUTING_STATES (the graph's states, default "pa,oh"; one state uses its extract as it is),
-BEAMLINE_THREADS (default 4).
+BEAMLINE_ROUTING_STATES (the graph's states, keys of packbuilder/states/states.json, default "pa,oh";
+one state uses its extract as it is), BEAMLINE_ROUTING_MAP_TIME (the extracts' map time, e.g.
+2026-11-29T21:20:59Z: the boundaries step then reads no extract), BEAMLINE_THREADS (default 4).
 
 experiments (not part of `all`):
     tiles-unmerged   build from the two state PBFs passed separately, into
@@ -41,8 +46,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common as C  # noqa: E402
 import driveways  # noqa: E402
+import graph_states as G  # noqa: E402
 
 STAMPS = C.BUILD / "stamps"
+REPORT = C.PACKS / "report.json"
 
 
 def signature(paths: list[Path], **extra) -> dict:
@@ -83,12 +90,30 @@ def stamp(step: str, info: dict, sig: dict | None = None) -> None:
 def step_inputs(force: bool) -> None:
     raw = [C.OSM_IN / f"{name}-{C.SNAPSHOT}.osm.pbf" for name in C.STATES.values()]
     sig = signature(raw, driveways_rule=driveways.RULE)
+    gone = [p for p in raw if not p.exists()]
+    f = STAMPS / "inputs.json"
+    last = (C.load_json(f).get("input_signature") or {}) if f.exists() else {}
+    if gone and last.keys() == sig.keys():
+        # This step built from these very extracts before and they were deleted since (the weekly build
+        # deletes them after it): no download is coming, so none is waited for.
+        if (len(gone) == len(raw) and C.MERGED_PBF.exists() and last["driveways_rule"] == driveways.RULE
+                and not force):
+            print("[inputs] the extracts are gone and the graph's input built from them is here, skipping")
+            return
+        sys.exit(f"[inputs] gone from {C.rel(C.OSM_IN)} since this step built from them: "
+                 + ", ".join(p.name for p in gone))
     if done("inputs", sig) and C.MERGED_PBF.exists() and not force:
         print("[inputs] the graph's input exists, skipping")
         return
+    # Otherwise every extract is waited for: a local build may start while tools/fetch_osm_extracts.ps1 is
+    # still downloading them, one state after the other. Several states: osmium merge joins the extracts
+    # into a temporary file (the extracts stay); the command is made before the wait, so a missing osmium
+    # ends the step at once.
+    merged = C.MERGED_PBF.with_name(C.MERGED_PBF.name.replace(".osm.pbf", ".merged.osm.pbf"))
+    merge = G.merge_command(merged, raw) if len(raw) > 1 else None
     pbfs = [C.wait_for_osm_input(f"{name}-{C.SNAPSHOT}.osm.pbf") for name in C.STATES.values()]
     C.MERGED_PBF.parent.mkdir(parents=True, exist_ok=True)
-    if len(pbfs) == 1:
+    if merge is None:
         # one state: its extract is the graph's input, with the entrance driveways opened (driveways.py)
         opened = driveways.open_entrances(pbfs[0], C.MERGED_PBF)
         print(f"[inputs] {opened['driveways_opened']} entrance driveways opened", flush=True)
@@ -96,15 +121,14 @@ def step_inputs(force: bool) -> None:
                          "driveways": opened}, sig)
         return
     print(f"[inputs] md5 ok: {[p.name for p in pbfs]}; merging", flush=True)
-    merged = C.MERGED_PBF.with_name(C.MERGED_PBF.name.replace(".osm.pbf", ".merged.osm.pbf"))
-    res = C.run_measured([sys.executable, C.HERE / "merge_osm.py", merged, *pbfs],
-                         C.LOGS / "merge_osm.log")
-    if res["returncode"] != 0:
-        sys.exit(f"merge failed, see {res['log']}")
-    log = (C.LOGS / "merge_osm.log").read_text()
-    merge_info = json.loads(log[log.index("{"):])
-    opened = driveways.open_entrances(merged, C.MERGED_PBF)
-    merged.unlink()
+    try:
+        res = C.run_measured(merge, C.LOGS / "osmium_merge.log")
+        if res["returncode"] != 0:
+            sys.exit(f"osmium merge failed, see {res['log']}")
+        merge_info = {"tool": "osmium merge", "size_bytes": merged.stat().st_size}
+        opened = driveways.open_entrances(merged, C.MERGED_PBF)
+    finally:
+        merged.unlink(missing_ok=True)  # also when the merge or the driveways pass failed
     print(f"[inputs] {opened['driveways_opened']} entrance driveways opened", flush=True)
     res.update(merge=merge_info, inputs={p.name: p.stat().st_size for p in pbfs}, driveways=opened)
     stamp("inputs", res, sig)
@@ -161,13 +185,19 @@ def step_config(force: bool) -> None:
 
 # ---------------------------------------------------------------- boundaries + admins
 def step_boundaries(force: bool) -> None:
-    """Complete boundary relations (US, PA, OH, neighbours) at the snapshot time, via Overpass."""
-    snap = C.OSM_IN / f"{next(iter(C.STATES.values()))}-{C.SNAPSHOT}.osm.pbf"
-    sig = signature([snap])
+    """Complete boundary relations (the US and every state of the table) at the map time, via Overpass.
+    The map time is BEAMLINE_ROUTING_MAP_TIME when it is set (no extract is read), else the header
+    value of the first state's extract."""
+    relations = sorted(G.boundary_relations(C.TABLE))  # part of what the step was built from
+    if C.MAP_TIME:
+        when, sig = C.MAP_TIME, signature([], map_time=C.MAP_TIME, relations=relations)
+    else:
+        when = C.OSM_IN / f"{next(iter(C.STATES.values()))}-{C.SNAPSHOT}.osm.pbf"
+        sig = signature([when], relations=relations)
     if done("boundaries", sig) and C.BOUNDARIES_PBF.exists() and not force:
         print("[boundaries] exists, skipping")
         return
-    res = C.run_measured([sys.executable, C.HERE / "fetch_boundaries.py", C.BOUNDARIES_PBF, snap],
+    res = C.run_measured([sys.executable, C.HERE / "fetch_boundaries.py", C.BOUNDARIES_PBF, when],
                          C.LOGS / "fetch_boundaries.log")
     if res["returncode"] != 0:
         sys.exit(f"boundary fetch failed, see {res['log']}")
@@ -353,6 +383,7 @@ def tar_manifest(tar_path: Path) -> list[dict]:
 
 
 def make_pack(state: str, polygon_geojson_dir: Path) -> dict:
+    """Cut one state's pack (tar and manifest) from the tiles; raises when the cut fails."""
     out = C.PACKS / state
     out.mkdir(parents=True, exist_ok=True)
     tar_path = out / f"routing-{state}-{C.SNAPSHOT}.tar"
@@ -360,8 +391,10 @@ def make_pack(state: str, polygon_geojson_dir: Path) -> dict:
     res = C.run_measured([sys.executable, "-m", "valhalla.valhalla_build_extract", "-i", inline,
                           "-g", polygon_geojson_dir, "--overwrite", "-v"], C.LOGS / f"extract_{state}.log")
     if res["returncode"] != 0:
-        sys.exit(f"valhalla_build_extract failed for {state}, see {res['log']}")
+        raise RuntimeError(f"valhalla_build_extract failed for {state}, see {res['log']}")
     tiles = tar_manifest(tar_path)
+    if not tiles:
+        raise RuntimeError(f"the cut of {state} holds no tile")
     build_ids = sorted({t["build_id"] for t in tiles})
     manifest = {
         "format": "beamline-routing-pack/1",
@@ -387,25 +420,86 @@ def make_pack(state: str, polygon_geojson_dir: Path) -> dict:
 
 
 def step_packs(force: bool) -> None:
+    """Each state's pack cut on its own (graph_states.cut_states): a failed cut leaves no pack folder
+    and is listed in the report with its error. The report (REPORT) is written every time the step
+    runs; the step fails when no pack was cut or the cut packs carry different graph builds."""
     sig = signature([STAMPS / "tiles.json"] + [C.OSM_IN / f"{name}.poly" for name in C.STATES.values()])
-    if done("packs", sig) and all((C.PACKS / s / "manifest.json").exists() for s in C.STATES) and not force:
+    if (done("packs", sig) and all((C.PACKS / s / "manifest.json").exists() for s in C.STATES)
+            and REPORT.exists() and not force):
         print("[packs] exist, skipping")
         return
-    info = {}
-    for state, name in C.STATES.items():
+
+    def cut(state: str) -> dict:
         gj_dir = C.PACKS / "_polygons" / state
         gj_dir.mkdir(parents=True, exist_ok=True)
-        C.save_json(gj_dir / f"{state}.geojson", poly_to_geojson(C.OSM_IN / f"{name}.poly"))
-        info[state] = make_pack(state, gj_dir)
-    if {"pa", "oh"} <= set(C.STATES):
-        # shared tiles: same path in both packs; must be byte-identical (same build)
-        man = {s: C.load_json(C.PACKS / s / "manifest.json") for s in ("pa", "oh")}
-        sets = {s: {t["path"]: t["sha256"] for t in m["tiles"]} for s, m in man.items()}
-        shared = sorted(set(sets["pa"]) & set(sets["oh"]))
-        info["shared_tiles"] = len(shared)
-        info["shared_identical"] = all(sets["pa"][p] == sets["oh"][p] for p in shared)
-        info["shared_bytes"] = sum(t["bytes"] for t in man["pa"]["tiles"] if t["path"] in set(shared))
+        C.save_json(gj_dir / f"{state}.geojson", poly_to_geojson(C.OSM_IN / f"{C.STATES[state]}.poly"))
+        return make_pack(state, gj_dir)
+
+    cuts = G.cut_states(list(C.STATES), cut, C.PACKS)
+    cut_ok = [s for s, c in cuts.items() if c["cut"] == "ok"]
+    # shared tiles: same path in two packs; must be byte-identical (same build)
+    report = G.packs_report(C.SNAPSHOT, C.GRAPH_NAME, cuts,
+                            {s: C.load_json(C.PACKS / s / "manifest.json") for s in cut_ok})
+    save_report(report)
+    error = G.packs_error(cuts)
+    if error:
+        sys.exit(f"[packs] {error}")
+    info = {s: c["result"] if c["cut"] == "ok" else {"error": c["error"]} for s, c in cuts.items()}
+    info["shared_tiles"] = report["shared_tiles"]
     stamp("packs", info, sig)
+
+
+def save_report(report: dict) -> None:
+    """REPORT through a temporary file and a rename, so a reader finds the whole old or the whole new
+    report, never a half-written one."""
+    tmp = REPORT.with_name(REPORT.name + ".part")
+    C.save_json(tmp, report)
+    os.replace(tmp, REPORT)
+
+
+# ---------------------------------------------------------------- pairs
+def pair_router():
+    """route(from, to) on the uncut tiles with the plain request of route_lib."""
+    import route_lib as R
+
+    cfg = C.load_json(C.BUILD_CONFIG)
+    cfg["mjolnir"].update(tile_dir=str(C.TILE_DIR), tile_extract="", traffic_extract="")
+    cfg["logging"]["type"] = ""
+    actor = R.actor(cfg)
+    return lambda a, b: R.route(actor, R.request([a, b]))
+
+
+def step_pairs(force: bool) -> None:
+    """The pair check, a report that gates nothing: for every two states whose packs share a tile, one
+    route between the centres of their boxes (state table bbox) with the plain request of route_lib,
+    on the uncut tiles; added to the report as pair_check. With one state it does nothing; with no pair
+    the engine is not opened. It ends with exit code 1 only when the report is missing or cannot be
+    read (the packs step has not written it); a pair's result never fails it."""
+    if len(C.STATES) < 2:
+        print("[pairs] one state: no pairs")
+        return
+    try:
+        report = C.load_json(REPORT)
+        pairs = [[a, b] for a, b in (p["states"] for p in report["shared_tiles"])]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit(f"[pairs] {C.rel(REPORT)} cannot be read ({G.one_line(e)}): run the packs step first")
+    if "pair_check" in report and not force:
+        print("[pairs] checked, skipping")
+        return
+    route = None
+    if pairs:
+        try:
+            route = pair_router()
+        except Exception as e:  # the check gates nothing: each pair is listed with the engine's error
+            error = G.one_line(e)
+            print(f"[pairs] the engine could not be opened on the uncut tiles: {error}", flush=True)
+
+            def route(a, b):
+                return {"error": error}
+    report["pair_check"] = G.check_pairs(pairs, C.TABLE, route)
+    save_report(report)
+    for p in report["pair_check"]:
+        print(f"[pairs] {'-'.join(p['states'])}: {p['result']} ({p['detail']})", flush=True)
 
 
 STEPS = {
@@ -416,6 +510,7 @@ STEPS = {
     "admins": step_admins,
     "tiles": step_tiles,
     "packs": step_packs,
+    "pairs": step_pairs,
 }
 
 

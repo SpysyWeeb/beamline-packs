@@ -37,21 +37,35 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 
-STATES = {
-    "pa": {"pbf": "data/osm/pennsylvania-261114.osm.pbf", "poly": "data/osm/pennsylvania.poly",
-           "name": "Pennsylvania", "abbr": "PA", "iso": "US-PA"},
-    "oh": {"pbf": "data/osm/ohio-261114.osm.pbf", "poly": "data/osm/ohio.poly",
-           "name": "Ohio", "abbr": "OH", "iso": "US-OH"},
-    "ca": {"pbf": "data/osm/california-261114.osm.pbf", "poly": "data/osm/california.poly",
-           "name": "California", "abbr": "CA", "iso": "US-CA"},
-}
+# the 50 states and the District of Columbia (packbuilder/states/README.md)
+STATES_TABLE = os.path.join(REPO, "packbuilder", "states", "states.json")
+# the date of the extracts when BEAMLINE_SNAPSHOT is not set (the extracts of the first local builds)
+DEFAULT_SNAPSHOT = "261114"
+
+
+def load_states(snapshot: str = DEFAULT_SNAPSHOT, table: str = STATES_TABLE) -> dict:
+    """Per key of the state table (lower-case postal code): the Geofabrik extract
+    data/osm/<slug>-<snapshot>.osm.pbf, its outline data/osm/<slug>.poly, the name, the postal
+    abbreviation (abbr) and the ISO 3166-2 code (iso). A table that cannot be read, or has no state,
+    ends the build with one line naming the file."""
+    try:
+        with open(table, encoding="utf-8") as f:
+            rows = json.load(f)["states"]
+        states = {key: {"pbf": f"data/osm/{r['slug']}-{snapshot}.osm.pbf", "poly": f"data/osm/{r['slug']}.poly",
+                        "name": r["name"], "abbr": r["usps"], "iso": r["iso"]} for key, r in rows.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        why = exc.strerror if isinstance(exc, OSError) else f"{type(exc).__name__}: {exc}"
+        sys.exit(f"state table {table}: cannot be read ({why})")
+    if not states:
+        sys.exit(f"state table {table}: no states in it")
+    return states
+
+
 # The weekly build (the packs repository) sets BEAMLINE_SNAPSHOT (YYMMDD) to the date of its extracts.
 _SNAP = os.environ.get("BEAMLINE_SNAPSHOT")
-if _SNAP:
-    if not (len(_SNAP) == 6 and _SNAP.isdigit()):
-        sys.exit(f"BEAMLINE_SNAPSHOT={_SNAP!r}: expected YYMMDD")
-    for _st in STATES.values():
-        _st["pbf"] = _st["pbf"].replace("-261114.", f"-{_SNAP}.")
+if _SNAP and not (len(_SNAP) == 6 and _SNAP.isdigit()):
+    sys.exit(f"BEAMLINE_SNAPSHOT={_SNAP!r}: expected YYMMDD")
+STATES = load_states(_SNAP or DEFAULT_SNAPSHOT)
 SCHEMA_VERSION = 1
 KIND_PLACE, KIND_STREET, KIND_POI = 1, 2, 3
 DIRECTIONAL_WORDS = {"north", "south", "east", "west", "northeast", "northwest", "southeast", "southwest"}
@@ -411,16 +425,8 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         state_src = "Geofabrik .poly (state boundary relation not assembled)"
     shapely.prepare(state_poly)
 
-    def inside_state(g) -> bool:
-        return state_poly.contains(g.representative_point())
-
-    county_idx = [i for i, b in enumerate(B) if b["tags"].get("boundary") == "administrative"
-                  and b["tags"].get("admin_level") == "6" and b["tags"].get("name") and inside_state(bgeoms[i])]
-    muni_idx = [i for i, b in enumerate(B) if b["tags"].get("boundary") == "administrative"
-                and b["tags"].get("admin_level") == "8" and b["tags"].get("name") and inside_state(bgeoms[i])]
-    if not muni_idx:
-        muni_idx = [i for i, b in enumerate(B) if b["tags"].get("admin_level") == "7"
-                    and b["tags"].get("name") and inside_state(bgeoms[i])]
+    # either list may be empty: the District of Columbia has no county and no municipality
+    county_idx, muni_idx = geo.admin_areas(B, bgeoms, state_poly)
     county_polys = [bgeoms[i] for i in county_idx]
     muni_polys = [bgeoms[i] for i in muni_idx]
     lap(f"boundaries: {len(county_idx)} counties, {len(muni_idx)} municipalities ({state_src})")
@@ -431,6 +437,16 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         m = geo.assign_points(lons, lats, muni_polys)
         c = geo.assign_points(lons, lats, county_polys)
         return m, c
+
+    # A feature in no municipality and no county is kept when it lies in the state's outline (the
+    # District of Columbia has neither; Alaska's unorganized area has no county), with no municipality
+    # and no county and the state's abbreviation as its place; outside the outline it is dropped.
+    # The build statistic inside_state_no_county (<state>-build-stats.json, index -> counts) counts the
+    # features in no county AND no municipality: places = place nodes (kept before too; only their
+    # subtitle is new), streets and pois = the entries gained (pois after the de-duplication),
+    # address_points = address points, not entries (a ZIP entry that exists only because of them is
+    # not counted).
+    only_state = {"places": 0, "streets": 0, "pois": 0, "address_points": 0}
 
     # ---------------- entries: places ----------------
     entries = []      # dicts with keys of the entry table + extras
@@ -543,10 +559,13 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         where = ", ".join(x for x in (entries[meid - 1]["name"] if meid else None,
                                       entries[ceid - 1]["name"] if ceid else None) if x)
         label = {"neighbourhood": "Neighborhood"}.get(ptype, ptype.capitalize())   # US spelling (ranking.json us_spellings)
+        # in no municipality and no county (only in the state): the state's abbreviation alone
         eid = add_entry(kind=KIND_PLACE, name=t["name"], type=ptype, lat=p["lat"], lon=p["lon"],
                         importance=place_importance(ptype, pop), muni=meid, county=ceid,
                         alt=[t[a] for a in ("alt_name", "official_name", "short_name") if a in t],
-                        subtitle=f"{label} in {where}" if where else label)
+                        subtitle=f"{label} in {where}" if where else cfg["abbr"])
+        if not where:
+            only_state["places"] += 1
         place_rows.append((eid, f"{p['t']}{p['id']}", ptype, None, pop or None))
         if "bbox" in p:
             minx, miny, maxx, maxy = p["bbox"]
@@ -564,7 +583,9 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     acity = np.frombuffer(A["city"], dtype=np.int32) if len(A["city"]) else np.zeros(0, np.int32)
     apc = np.frombuffer(A["pc"], dtype=np.int32) if len(A["pc"]) else np.zeros(0, np.int32)
     am, ac = locate(alon, alat)
-    a_in = (am >= 0) | (ac >= 0)
+    a_only = geo.only_in_state(alon, alat, am, ac, state_poly)
+    a_in = (am >= 0) | (ac >= 0) | a_only
+    only_state["address_points"] = int(a_only.sum())
     lap(f"addresses located: {len(alon)} points, {int(a_in.sum())} inside the state")
 
     # ZIP places
@@ -633,8 +654,10 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     vm, vc = locate(vx, vy)
     lap(f"road vertices located: {len(vx)}")
     nm = len(muni_polys) + 1
-    # locality code per vertex: municipality, else county (offset), else -1 (outside)
-    loc = np.where(vm >= 0, vm, np.where(vc >= 0, nm + vc, -1)).astype(np.int64)
+    # locality code per vertex (geo.locality_codes): municipality, else county (offset nm), else the
+    # code of "only in the state" (nm + number of counties), else -1 (outside the state: dropped)
+    loc, n_codes = geo.locality_codes(vm, vc, geo.only_in_state(vx, vy, vm, vc, state_poly),
+                                      len(muni_polys), len(county_polys))
     # segment lengths, attributed to the first vertex
     same = np.zeros(len(vx), bool)
     same[:-1] = widx[:-1] == widx[1:]
@@ -642,15 +665,7 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     if len(vx) > 1:
         d = geo.haversine_m(vy[:-1], vx[:-1], vy[1:], vx[1:])
         seglen[:-1] = np.where(same[:-1], d, 0.0)
-    keep = loc >= 0
-    kidx = np.flatnonzero(keep)
-    comp = widx[kidx].astype(np.int64) * (2 * nm + 2) + loc[kidx]
-    order = np.argsort(comp, kind="stable")
-    sidx = kidx[order]
-    scomp = comp[order]
-    bnd = np.flatnonzero(np.diff(scomp)) + 1
-    st_ = np.concatenate([[0], bnd])
-    en_ = np.concatenate([bnd, [len(scomp)]])
+    sidx, st_, en_ = geo.way_portions(widx, loc, n_codes)
     portions = []  # (way index, loc, minx, miny, maxx, maxy, length, midx, midy, runs)
     nv = len(vx)
     for s, e in zip(st_, en_):
@@ -672,7 +687,7 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
                 runs.append((i0, i1))
         portions.append((w, lc, float(vx[ii].min()), float(vy[ii].min()), float(vx[ii].max()),
                          float(vy[ii].max()), float(seglen[ii].sum()), float(vx[mid]), float(vy[mid]), runs))
-    del vm, vc, loc, widx, seglen, sidx, scomp
+    del vm, vc, loc, widx, seglen, sidx
     line_runs = []   # (street entry id, first vertex, last vertex) of vx/vy: the lines of the streets
     lap(f"road portions: {len(portions)}")
 
@@ -757,11 +772,14 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
                 ceid = entries[meid - 1]["county"] if meid else None
             else:
                 meid = None
-                ceid = county_eid.get(lc - nm)
+                ceid = county_eid.get(lc - nm)   # None for the code of "only in the state"
             importance = rc.get(best_hw, 0.1) + imp["road_length_bonus_per_log10_km"] * max(
                 0.0, math.log10(max(length, 1.0) / 1000.0) + 1)
             sub = ", ".join(x for x in (entries[meid - 1]["name"] if meid else None,
                                         entries[ceid - 1]["name"] if ceid else None) if x)
+            if not sub:   # in no municipality and no county: the state's abbreviation alone
+                sub = cfg["abbr"]
+                only_state["streets"] += 1
             alts.discard(name)
             eid = add_entry(kind=KIND_STREET, name=name, type=best_hw, lat=longest[8], lon=longest[7],
                             importance=round(min(1.0, importance), 4), muni=meid, county=ceid,
@@ -859,6 +877,7 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     olon = np.array([p["lon"] for p in POI])
     olat = np.array([p["lat"] for p in POI])
     om, oc = locate(olon, olat)
+    o_only = geo.only_in_state(olon, olat, om, oc, state_poly)
     # dedupe: same name key + primary category within ~150 m (node and area of one place)
     seen_cell = {}
     brand_rows = {}
@@ -876,9 +895,12 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         if b and w:
             wd_by_key[normalize.key(b)][w] += 1
     wd_by_key = {k: c.most_common(1)[0][0] for k, c in wd_by_key.items()}
-    for j, p in enumerate(POI):
-        if om[j] < 0 and oc[j] < 0:
-            continue
+    # the POIs in a municipality or a county first, in the extract's order, then those only in the state
+    # (the rest lie outside the state: dropped). So one kept only because it lies in the state never
+    # takes the place of its twin in a county (of two twins the first is kept) or an earlier brand id.
+    located = (om >= 0) | (oc >= 0)
+    for j in np.concatenate([np.flatnonzero(located), np.flatnonzero(o_only)]).tolist():
+        p = POI[j]
         t = p["tags"]
         cats = p["cats"]
         prim = rb.primary(cats)
@@ -930,7 +952,8 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
             importance = max(importance, 0.9)
         hn, stt = t.get("addr:housenumber"), t.get("addr:street")
         city = first_value(t.get("addr:city"))
-        where = entries[meid - 1]["name"] if meid else (entries[ceid - 1]["name"] if ceid else "")
+        # in no municipality and no county: the state's abbreviation stands for the place
+        where = entries[meid - 1]["name"] if meid else (entries[ceid - 1]["name"] if ceid else cfg["abbr"])
         # display: first value of OSM ';' lists ('476;478' -> '476'); the poi table keeps the raw tags
         hn1, stt1 = first_value(hn), first_value(stt)
         if hn1 and stt1:
@@ -969,6 +992,8 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         if pcode in zip_eid:
             ctx[eid][zip_eid[pcode]] = (5, 1.0)
         n_poi += 1
+        if meid is None and ceid is None:
+            only_state["pois"] += 1
     lap(f"pois: {n_poi} (dropped {n_dup} node/area duplicates; {n_in_park} natural places in "
         f"{len(PARKS)} named parks)")
 
@@ -1213,7 +1238,9 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
               "brand_aliases": stored["brand_alias"], "category_terms": stored["category_term"],
               "poi_prefix_rows": stored["poi_prefix"], "streets_with_addr_key": n_addr_key,
               "zips": len(zip_eid), "counties": len(county_idx),
-              "municipalities": len(muni_idx), "boundaries_rebuilt": rebuilt, "boundaries_not_rebuilt": unrebuilt}
+              "municipalities": len(muni_idx), "boundaries_rebuilt": rebuilt, "boundaries_not_rebuilt": unrebuilt,
+              # features in no county and no municipality, by kind (what each number counts: at only_state)
+              "inside_state_no_county": only_state}
     info = {"seconds": round(time.time() - t0, 1), "peak_rss_mb": round(peak_rss_bytes() / 2**20),
             "counts": counts, "timings": timings, "output": rel(out), "output_bytes": os.path.getsize(out),
             "sqlite_version": sqlite3.sqlite_version, "addr_key": addr_key_info}

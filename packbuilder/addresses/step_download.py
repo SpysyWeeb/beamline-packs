@@ -7,6 +7,13 @@ to packbuilder/addresses/sources.lock.json; when a lock entry exists, a
 re-download that does not match it fails loudly (upstream changed the file).
 The NAD text file (8.5 GB) is fetched with up to 4 parallel HTTP range
 requests into part files, so an interrupted download resumes.
+
+What this run fetched from the Census server (files and bytes really downloaded, the seconds from
+the first request to the last answer, retries = tries after the first, failed = files that failed
+every try) is written to <data>/reports/downloads.json by every run of the step (--only too), also
+when the step fails or is skipped as done (then all counts are 0); a failed write only prints a warning:
+    {"format": "beamline-address-downloads/1",
+     "census": {"files": N, "bytes": N, "seconds": X, "retries": N, "failed": N}}
 """
 from __future__ import annotations
 
@@ -14,14 +21,49 @@ import concurrent.futures as cf
 import json
 import os
 import shutil
+import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from common import DL, HERE, MAX_THREADS, SOURCES, STATE_INFO, USER_AGENT, Step, dl_file, file_mb, rel, sha256_file
+from common import (DL, HERE, MAX_THREADS, REPORTS, SOURCES, STATE_INFO, USER_AGENT, Step, dl_file, file_mb, rel,
+                    sha256_file)
 
 LOCK = HERE / "sources.lock.json"
 UA = USER_AGENT
+DOWNLOADS = REPORTS / "downloads.json"
+
+
+class CensusCounts:
+    """This run's downloads from the Census server (several download threads add to it)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.files = self.bytes = self.retries = self.failed = 0
+        self._first = self._last = None
+
+    def add(self, url: str, start: float, tries: int, size: int | None) -> None:
+        """One file: the time of its first try, the tries made and its size (None: every try failed)."""
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if not (host == "census.gov" or host.endswith(".census.gov")):
+            return
+        with self._lock:
+            self.retries += tries - 1
+            if size is None:
+                self.failed += 1
+            else:
+                self.files += 1
+                self.bytes += size
+            self._first = start if self._first is None else min(self._first, start)
+            self._last = max(self._last or start, time.time())
+
+    def write(self, path: Path) -> None:
+        seconds = round(self._last - self._first, 1) if self._first is not None else 0
+        census = {"files": self.files, "bytes": self.bytes, "seconds": seconds, "retries": self.retries,
+                  "failed": self.failed}
+        path.write_text(json.dumps({"format": "beamline-address-downloads/1", "census": census}, indent=1) + "\n",
+                        encoding="utf-8")
 
 
 def load_lock() -> dict:
@@ -43,18 +85,24 @@ def http_size(url: str) -> int:
         return int(r.headers.get("Content-Length", "0"))
 
 
-def fetch_simple(url: str, dest: Path, retries: int = 4) -> None:
+def fetch_simple(url: str, dest: Path, retries: int = 4, counts: CensusCounts | None = None) -> None:
     tmp = dest.with_name(dest.name + ".part")
+    start = time.time()
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=UA)
             with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
                 shutil.copyfileobj(r, f, 1 << 20)
             tmp.replace(dest)
-            return
         except Exception as e:  # network hiccups: retry
             print(f"  retry {attempt + 1} for {dest.name}: {e}", flush=True)
             time.sleep(5 * (attempt + 1))
+            continue
+        if counts is not None:
+            counts.add(url, start, attempt + 1, dest.stat().st_size)
+        return
+    if counts is not None:
+        counts.add(url, start, retries, None)
     raise RuntimeError(f"failed to download {url}")
 
 
@@ -109,16 +157,16 @@ def fetch_ranged(url: str, dest: Path, parallel: int, chunk_mb: int = 256) -> No
     shutil.rmtree(parts_dir)
 
 
-def jobs(skip_nad: bool, only: str | None):
+def jobs(skip_nad: bool, only: str | None, info: dict = STATE_INFO):
+    """(lock key, URL, destination, parallel requests) of every file of the state (common.state_info)."""
     out = []
-    files = {k: f for k, f in SOURCES["files"].items() if k in STATE_INFO["files"]}
-    for key, f in files.items():
+    for key, f in info["files"].items():
         if key == "nad_txt" and skip_nad:
             continue
         name = "nad_r24_TXT.zip" if key == "nad_txt" else f["url"].split("/")[-1]
         out.append((key, f["url"], dl_file(name), f.get("parallel", 1)))
-    for c in STATE_INFO["county_fips3"]:
-        county5 = SOURCES["state"]["fips"] + c
+    for c in info["county_fips3"]:
+        county5 = info["fips"] + c
         url = SOURCES["tiger_addrfeat_url"].format(county5=county5)
         out.append((f"addrfeat_{county5}", url, dl_file("addrfeat/" + url.split("/")[-1]), 1))
     if only:
@@ -126,12 +174,8 @@ def jobs(skip_nad: bool, only: str | None):
     return out
 
 
-def main():
-    st = Step("download", extra_args=[(("--skip-nad",), {"action": "store_true"}),
-                                      (("--only",), {"default": None})])
-    if st.args.only:  # separate bookkeeping, e.g. --only nad
-        st.name = f"download_{st.args.only}"
-        st.metrics_path = st.metrics_path.with_name(st.name + ".json")
+def download(st: Step, counts: CensusCounts) -> None:
+    """The step: every file of the state not yet on disk, then the lock entries and the metrics."""
     with st:
         lock = load_lock()
         (DL / "addrfeat").mkdir(parents=True, exist_ok=True)
@@ -141,7 +185,7 @@ def main():
 
         def run_small(j):
             key, url, dest, _ = j
-            fetch_simple(url, dest)
+            fetch_simple(url, dest, counts=counts)
             return key
 
         with cf.ThreadPoolExecutor(max_workers=MAX_THREADS) as ex:
@@ -178,6 +222,22 @@ def main():
             "other_mb": {k: round(v / 1e6, 2) for k, v in sizes.items()
                          if not k.startswith("addrfeat_") and k != "nad_txt"},
         })
+
+
+def main():
+    st = Step("download", extra_args=[(("--skip-nad",), {"action": "store_true"}),
+                                      (("--only",), {"default": None})])
+    if st.args.only:  # separate bookkeeping, e.g. --only nad
+        st.name = f"download_{st.args.only}"
+        st.metrics_path = st.metrics_path.with_name(st.name + ".json")
+    counts = CensusCounts()
+    try:
+        download(st, counts)
+    finally:
+        try:  # the step's own result or error stands, whatever happens to this report
+            counts.write(DOWNLOADS)
+        except OSError as e:
+            print(f"[download] warning: {rel(DOWNLOADS)} not written: {e}", flush=True)
 
 
 if __name__ == "__main__":

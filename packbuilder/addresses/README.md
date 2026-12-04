@@ -31,7 +31,7 @@ On Linux use `.venv/addresses/bin/python`. Nothing is Windows-specific.
 ### Another state, another folder (round 3)
 
 `common.py` reads three environment variables, so every step process of `run.py` sees the same:
-`BEAMLINE_ADDR_STATE` (a key of `sources.json` "states": `pa`, the default, or `oh`),
+`BEAMLINE_ADDR_STATE` (a key of the state table, see below: any of the 50 states or `dc`; default `pa`),
 `BEAMLINE_ADDR_DATA` (the data folder written; default `data/addresses`) and
 `BEAMLINE_ADDR_INPUTS` (a data folder only read: a download or work file missing from the data
 folder is taken from there). Work files and outputs are named by the state (`osm_oh.sqlite`,
@@ -50,9 +50,9 @@ round 3: the OH file has OSM points and TIGER ranges only.
 
 | Step | Script | Reads | Writes |
 |---|---|---|---|
-| download | `step_download.py --skip-nad` | Census, TIGER (URLs in `sources.json`) | `data/addresses/download/`, `sources.lock.json` (SHA-256) |
+| download | `step_download.py --skip-nad` | Census, TIGER (URLs in `sources.json`) | `data/addresses/download/`, `sources.lock.json` (SHA-256), `reports/downloads.json` |
 | nad | `step_nad.py` | USDOT NAD r24 hosted view (PA rows only) | `download/nad_service/*.jsonl.gz`, `work/nad_pa.sqlite` |
-| extra | `step_extra.py` | open point layers in `sources.json` `extra_point_sources` (City of Scranton 911, PDDL) | `work/extra_pa.sqlite` |
+| extra | `step_extra.py` | open point layers in `sources.json` `extra_point_sources` (City of Scranton 911, PDDL); skipped for a state without one | `work/extra_pa.sqlite` |
 | osm | `step_osm.py` | `data/osm/pennsylvania-261114.osm.pbf` (waits for its MD5) | `work/osm_pa.sqlite` |
 | tiger | `step_tiger.py` | TIGER/Line 2026 ADDRFEAT, 67 counties | `work/tiger_pa.sqlite` |
 | coverage | `step_coverage.py` | the above + Census housing units | `reports/coverage_*.{csv,json}`, `county_types.json` |
@@ -65,8 +65,53 @@ round 3: the OH file has OSM points and TIGER ranges only.
 `report_tables.py` prints the markdown tables used in the experiment report.
 
 Every step writes `data/addresses/metrics/<step>.json` (wall time, CPU time, peak
-working set). `step_download.py --only nad` would fetch the 8.5 GB national NAD
-text file instead (resumable, 4 range requests); not needed for one state.
+working set). The 8.5 GB national NAD text file (`files.nad_txt`, fetched with 4
+resumable range requests) is in no state's file list, so `step_download.py --only nad`
+fetches nothing; a state would need `nad_txt` in its `extra_files`.
+
+### The state, its files and the lock file
+
+The state's facts come from the state table every builder reads,
+`packbuilder/states/states.json` (the 50 states and the District of Columbia, see
+`packbuilder/states/README.md`): name, postal code, FIPS code, Geofabrik name (the OSM
+extract is `data/osm/<name>-<snapshot>.osm.pbf`, snapshot from `BEAMLINE_SNAPSHOT`,
+default 261114), its counties and its middle latitude. `sources.json` holds no list per
+state. A state downloads:
+
+- `files.county_cb`, the national county file;
+- its county subdivisions, `tiger_cousub_url` with its FIPS code
+  (`tl_2026_42_cousub.zip` for Pennsylvania);
+- the files that `extra_files` names for it (keys of `files`): only Pennsylvania has
+  some, the two Census housing-unit tables its coverage report reads;
+- one TIGER/Line ADDRFEAT file per county of the table (`tiger_addrfeat_url`).
+
+Distances in degrees are scaled with `KX`, the cosine of the state's middle latitude
+(`common.py`; 41 degrees for Pennsylvania, the value the builder has always used). The
+`extra` step fetches only the sources of `extra_point_sources` whose `state` is the
+running state; a state without one skips the step with one printed line, and the build
+then has no extra points.
+
+The download step writes what it fetched from the Census server in this run to
+`<data folder>/reports/downloads.json`, also when it fails, and with all counts 0 when
+it is skipped because its files are already there (restored by the weekly build); a
+run with `--only` rewrites the file too, with that run's counts:
+`{"format": "beamline-address-downloads/1", "census": {"files", "bytes", "seconds",
+"retries", "failed"}}`. Files and bytes count only what was downloaded, `seconds` runs
+from the first request to the last answer, `retries` counts the tries after the first,
+`failed` the files that failed every try. The results are read in list order, and
+when that reading reaches a file that failed, the downloads not yet started are
+cancelled (the files listed before it and those already running finish), so a failed
+run counts only what it tried. If the file cannot be written, the step prints a
+warning and its own result stands.
+
+`sources.lock.json` records the URL, size and SHA-256 of downloaded files; a later
+download that does not match its entry stops the step. It holds entries only for files
+that were fetched on a developer's PC: Pennsylvania's and Ohio's Census files and the
+shared ones (none for California or any other state), and its `file` paths are those of
+the run that wrote each entry. The download step writes new entries into it at run
+time; on a hosted build machine that write is lost with the machine. A state that is
+not in the committed file is therefore checked against nothing on its first download;
+after that the weekly build reuses the copy it keeps in its `inputs` release.
 
 Normalisation edits change street keys: after editing `addrlib/us_street_norm.json`
 re-run `tiger` and `build` (`run.py --force tiger build`).

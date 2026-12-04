@@ -13,11 +13,17 @@ is ever sent to or read from this repository.
   StarPilot pins, with the pack's own rule files), the roads as StarPilot's own road-line tiles (`roads.tar`) and the roads in
   Mapd's format for its speed-limit map (`mapd.tar`), offered with the shared parts by `comma.json`
   (format `beamline-comma-catalog/1`). The app never reads them.
-- **States:** Pennsylvania. More states are one line in `build/config.json` ("states").
+- **States:** only Pennsylvania is published so far; other states follow one at a time as each
+  passes its checks: Pennsylvania and Ohio, then New York, New Jersey, Maryland, Delaware and West
+  Virginia, then the rest. The build is written to take any of the 50 states and the District of
+  Columbia (the state table, `packbuilder/states/states.json`); the states it publishes are one line
+  in `build/config.json` ("states").
 - **How often:** every Monday early morning (09:17 UTC: 4:17 AM US Eastern in winter, 5:17 AM in
-  summer), plus a "Run workflow" button.
+  summer), plus a "Run workflow" button, which, as set up now, publishes only on `main` and only
+  when its "publish" box is ticked (off by default).
 - **Kept:** the newest two builds of each state. The catalog names only the newest; the one before
-  stays a week longer for phones still downloading it.
+  stays a week longer for phones still downloading it. A build that a catalog names is never
+  deleted.
 
 > This repository is exported from the Beamline app repository (see `SOURCE.md`). Change files there
 > and export again; changes made here are overwritten by the next export.
@@ -26,8 +32,8 @@ is ever sent to or read from this repository.
 
 | Release tag | What it holds |
 |---|---|
-| `catalog` | `catalog.json`: the newest pack of every state, every file with its size and SHA-256; `comma.json`: the same for a comma device |
-| `us-pa-<YYYYMMDDhhmm>` | one Pennsylvania build: `manifest.json`, one file per part (gzip where it pays) and the three comma files |
+| `catalog` | `catalog.json`: the newest pack of every state, every file with its size and SHA-256; `comma.json`: the same for a comma device (a state's entry there may name an earlier build, see "How the weekly build works") |
+| `us-<state>-<YYYYMMDDhhmm>` | one build of one state (`us-pa-...` for Pennsylvania): `manifest.json`, one file per part (gzip where it pays) and, when its comma side passed, the three comma files |
 | `inputs` | the build's slower-changing inputs (below); not a pack, the app never reads it |
 
 The catalog's address is `https://github.com/<owner>/beamline-packs/releases/download/catalog/catalog.json`;
@@ -47,10 +53,10 @@ file the app's "Use a file instead" reads.
   [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL). The packs are
   a Produced Work and a Derivative Database of OpenStreetMap; anyone may use and share them under
   the ODbL with that credit. See `ATTRIBUTION.md`.
-- House numbers: OpenStreetMap (ODbL), the **U.S. Census Bureau TIGER/Line** address ranges and
-  county subdivisions (public domain, a US government work), the **USDOT National Address Database**
-  release 24 (US public domain) and, in Lackawanna County, the **City of Scranton GIS** 911 address
-  points (public domain, PDDL 1.0).
+- House numbers: OpenStreetMap (ODbL) and the **U.S. Census Bureau TIGER/Line** address ranges and
+  county subdivisions (public domain, a US government work) for every state; as set up now, for
+  Pennsylvania only, also the **USDOT National Address Database** release 24 (US public domain) and,
+  in Lackawanna County, the **City of Scranton GIS** 911 address points (public domain, PDDL 1.0).
 - Low-zoom map context: Natural Earth (public domain); OpenStreetMap water and land polygons from
   osmdata.openstreetmap.de (ODbL); time zones from timezone-boundary-builder (ODbL), build time only.
 
@@ -74,32 +80,59 @@ licences above apply to the packs.
 
 ## How the weekly build works
 
-One job on GitHub's standard Linux runner (`.github/workflows/weekly.yml`), one entry point
-(`build/weekly.py`):
+A chain of jobs on GitHub's free `ubuntu-24.04` machines (`.github/workflows/weekly.yml`, whose first
+lines list them), with one entry point for the building (`build/weekly.py`):
 
-1. **Privacy scan** (`build/privacy_scan.py`, required): generic patterns only (home paths,
-   private network addresses, e-mail addresses, token-like strings, device identifiers, binary or
-   large files). Nothing is built when it finds anything.
-2. **Inputs.** The Geofabrik extract of every state (`<state>-latest.osm.pbf`, checked against its
-   MD5, and its `.poly`); its replication date is the pack's OpenStreetMap date. When the latest
-   extract cannot be downloaded or does not match its MD5 (in November 2026 Geofabrik's "latest" link
-   pointed at a missing file for more than a day), the newest dated extract of the same folder
-   (`<state>-YYMMDD.osm.pbf`) that matches its own MD5 is used, if its map date is at most 10 days old
-   (`build/config.json` "extract_fallback"); the run's log, its summary and `run.json` say which file
-   was used and why. After every published run the extract itself is kept in the `inputs` release
-   (`extract-<state>-YYMMDD.osm.pbf`, one per state); when Geofabrik gives nothing usable at all (its
-   server could not be reached from GitHub's runners for hours that same month), that kept extract is
-   used under the same age limit. The slower-changing
-   inputs come from the `inputs` release; each is fetched from its publisher again only when the
-   publisher has a newer file and the kept copy is at least four weeks old (water and land polygons,
-   Natural Earth, QRank), or never (the Census, TIGER/Line and NAD files and the time zones, which
-   the builders pin by version or SHA-256). The Scranton points are fetched again every four weeks.
-   A release is used rather than the Actions cache because the cache drops an entry not used for
-   7 days (a weekly run is right at that edge, and a failed week would lose it) and holds 10 GB,
-   while a release keeps its files until they are replaced.
-3. **Build** (pinned versions, as the builders pin them): the map (`packbuilder/map`), the routing
-   graph of all the states of the build together, cut per state (`packbuilder/routing`), the search
-   index (`packbuilder/search`), the house numbers (`packbuilder/addresses`), the pack
+1. **Privacy scan** (`build/privacy_scan.py`, required, in the first job and in every state's job):
+   generic patterns only (home paths, private network addresses, e-mail addresses, token-like
+   strings, device identifiers, binary or large files). Nothing is built when it finds anything.
+2. **Plan** (`build/matrix.py plan`): the run's states (`build/config.json` "states", or the states
+   the "Run workflow" button names), whether the run publishes (step 8), and one OpenStreetMap day
+   for the whole run. The day is chosen by asking Geofabrik which dated files exist: the days one,
+   two and three before today are tried in that order, and the first day for which the checksum
+   files of three sample states of the run (the first, the middle and the last; fewer in a run of
+   fewer states) are there and at least 20 minutes old is the run's day (at most nine small
+   requests). Only those sample files are asked for: another state's file of that day may still be
+   missing, and that state is then not fetched (step 3). When Geofabrik answers but none of the three
+   days qualifies, nothing is built; when it cannot be reached from that machine, the day is two days
+   before today. One day for every state, because the states' roads are built together (step 4)
+   from extracts of one moment of the map.
+3. **Inputs.** The fetch jobs (`build/fetch.py`) get each state's extract of the run's day from
+   Geofabrik (`<state>-YYMMDD.osm.pbf`, checked against its MD5, and its `.poly`): at most 8 states a
+   machine and 4 machines at once, one file at a time with a pause between files, never a folder
+   listing or a "latest" file. Geofabrik refuses some of GitHub's machines; a state that a machine
+   could not fetch (refused, the file not there yet, a failed download) is tried again by the next
+   level on a fresh machine, up to four levels. Each fetched extract is handed on to the later jobs;
+   its header's replication date is the pack's OpenStreetMap date. A state that no level fetched
+   keeps last week's pack (below): the workflow never builds from an older copy of an extract. The
+   `inputs` job refreshes the shared inputs once for the run and builds Mapd's program once (when it
+   fails, each state's job uses the copies of the `inputs` release and builds Mapd itself); each
+   state's job restores its own house-number inputs and refreshes them by the same rule. The
+   slower-changing inputs come from the `inputs` release; each is fetched from its publisher again
+   only when the publisher has a newer file and the kept copy is at least four weeks old (water and
+   land polygons, Natural Earth, QRank), or never (the Census, TIGER/Line and NAD files and the time
+   zones, which the builders pin by version or SHA-256). The Scranton points are fetched again every
+   four weeks. Only the inputs that a published build used are saved back to the release. A release
+   is used rather than the Actions cache because the cache drops an entry not used for 7 days (a
+   weekly run is right at that edge, and a failed week would lose it) and holds 10 GB, while a
+   release keeps its files until they are replaced.
+4. **Routing** (one job, `weekly.py routing`): the roads of every fetched state are built as one
+   routing graph (`packbuilder/routing`) and cut into one routing pack per state. One graph, because
+   a phone can hold routing packs of one graph build only (the app refuses to mix two, and so does
+   `packbuilder/routing/packs.py`), and a route crosses a state line only when both states' packs of
+   one graph build are on the phone (one state's pack alone reaches about 19 km past its line).
+   Every extract must carry the same map time; a state whose extract carries another is left out of
+   the graph, and so is a state whose cut fails; the others go on. When the routing job fails, no
+   state's job runs and nothing is published that week: every phone keeps last week's packs, which
+   still fit together. For the same reason a publishing run builds the whole configured list, never
+   a part of it, which would get a graph build that matches no other published state. Whether the
+   graph of all 51 states fits one of GitHub's free machines is not measured yet, and this choice is
+   still open; the alternatives are graphs of regional groups (states of two groups cannot share a
+   phone, and a trip past a group's edge works only about 19 km into the next group) or one graph
+   per state (one state per phone).
+5. **Build, one job per state** (at most 8 at once; pinned versions, as the builders pin them): the
+   map (`packbuilder/map`), the search index (`packbuilder/search`), the house numbers
+   (`packbuilder/addresses`), the pack with the state's routing pack from the routing job
    (`packbuilder/pack/assemble.py`, format 3), then the pack's comma files (`packbuilder/comma`): the
    search code (the frozen release in `packbuilder/comma/search-release`, never the working copy in
    `packbuilder/search`: each file's size and SHA-256 are pinned in `packbuilder/comma/pins.json` and
@@ -107,35 +140,86 @@ One job on GitHub's standard Linux runner (`.github/workflows/weekly.yml`), one 
    `ranking.json` and `abbreviations.json`), the road tiles from the pack's map, and Mapd's archives made from the same extract by
    Mapd's own generator, built from StarPilot's public source at a pinned commit with Go 1.25.1
    (installed only from go.dev's archive whose SHA-256 `packbuilder/comma/pins.json` pins).
-4. **Checks** (nothing is published unless every one passes): the pack reads and every checksum
+6. **Checks** (a state is published only when every one passes): the pack reads and every checksum
    matches (`tools/read_pack.py --verify`); the search tests (`packbuilder/search/tests`, thresholds
-   in `build/config.json`); the routing part installs the way the app installs it and the test routes
-   of `build/route_checks.json` plan with lengths near their references; the pack is not much smaller
+   in `build/config.json`), with the search check's points: the state's own in `build/config.json`
+   "state_info", else points derived from its pack (its largest place inside it, and points 75 km
+   outside its box); the routing part installs the way the app installs it, the test routes of
+   `build/route_checks.json` plan with lengths near their references, and five trips from the pack's
+   largest place to the next five plan (at least four of them); the pack against the state table,
+   which comes from the Census (`build/check_state.py`: the counties its search part and its house
+   numbers know, its largest place found by name, the map's bounds and zooms, the search part's box,
+   the routing levels and the routing build); the pack is not much smaller
    than the published one (95 % of its size, 90 % of each part; `--allow-smaller` from the
-   "Run workflow" button passes a deliberate change). Apart from these, the comma files are checked:
+   "Run workflow" button passes a deliberate change). On a state's first publish every check that
+   can run must run and pass (the size comparison has nothing to compare with and is passed over).
+   Apart from these, the comma files are checked:
    all there and keeping their rules (`packbuilder/comma/check.py`: the search code is the pinned
    release and, unpacked and imported in a separate Python the way StarPilot loads it, finds known
-   places such as Peach Street and Erie in this week's search file; every road tile passes
-   StarPilot's decoder checks; Mapd itself admits the archives).
-5. **Catalog site** (`packbuilder/catalog/build_catalog.py --check`, then
+   places in this week's search file, such as Peach Street and Erie in Pennsylvania or, in a state
+   without such a list, its largest place by name; every road tile passes StarPilot's decoder checks;
+   Mapd itself admits the archives).
+7. **Catalog site** of each state (`packbuilder/catalog/build_catalog.py --check`, then
    `packbuilder/comma/catalog.py --check` for `comma.json`).
-6. **Publish:** first, before anything is uploaded, `catalog.json` must be the very file the run
-   checked (its size and SHA-256 are recorded in `data/out/run.json`) and every file it names must
-   still have the size and SHA-256 it gives; otherwise nothing is published. Then each pack build becomes a release, created as a draft, its files (the comma files
-   included) uploaded and compared, then published; then `catalog.json` of the `catalog` release is
-   replaced, then `comma.json`; then releases older than the newest two of each state are deleted
-   (never one that `catalog.json` or `comma.json` names); then changed inputs are saved to `inputs`.
-   A run that fails publishes nothing (a draft left behind is deleted) and the published packs stay
-   as they were. Only the workflow's own `GITHUB_TOKEN` (contents: write) is used.
+8. **Publish** (one job, the only one whose token can write: the workflow's own `GITHUB_TOKEN` with
+   contents: write, no other secret), only on `main`, on the schedule or with "publish" ticked. A
+   publishing run builds exactly the configured states, on the day it chooses itself, to the end;
+   with "publish" ticked, a run started with other states, a given day or a stop after routing is
+   refused. First it reads the published catalogs and decides what each planned state gets:
+   published, published already (when the job is run again), or kept, with the reason (not fetched,
+   left out of the routing graph or its cut failed, its build or a check failed, a file that is not
+   the one its catalog entry gives). When the published catalog cannot be read although packs are
+   published, nothing is decided and the run stops. A build older than the published one is never
+   published. Then, drafts first: each state gets a complete draft release, every file uploaded and
+   read back; a release left by a failed attempt is reused only when its files' checksums match, and
+   is made anew otherwise; a state whose draft fails twice keeps its published pack and is left out.
+   `catalog.json` is merged from the published one and this run's entries and checked (every other
+   entry must be the one published); if that check fails, nothing is published and the drafts are
+   deleted. Only after the draft of every state it names is complete are the drafts made public and
+   `catalog.json` uploaded, so a phone never sees a catalog that names files not yet there. If the
+   catalog upload fails, the published catalog is read back before anything is undone, and the
+   releases are set back to drafts only when it is verifiably the earlier one. `comma.json` follows:
+   one that fails its own check is left as it was, while the phone packs are published and the run
+   ends as failed. Pruning keeps the newest two builds of each state and never deletes one that
+   `catalog.json` or `comma.json` names; then the inputs the published states used are saved to
+   `inputs`. The job can be run again. GitHub calls that can safely be repeated are tried again, and
+   the job waits when the token's requests for the hour run low. Its report (each state published or
+   kept and why, the catalogs before and after) is on the run's summary page and kept with the run.
+
+   **Dry publish.** Every other run (not on `main`, or "publish" not ticked) ends in a dry publish
+   instead, on a token that can only read: the same decisions and phases into a folder laid out like
+   the releases, and its report says that nothing was sent to GitHub. Then `catalog.json` and
+   `comma.json` are compared in shape with the published ones (`weekly.py compare-catalog`), leaving
+   out the values that change every week (the serial and times, the packs' versions, the map day,
+   sizes and hashes). The folder's catalogs and the comparisons are kept with the run. A run that
+   stops after the routing job has no dry publish.
+
+**A state that fails keeps last week's pack.** A state that is not fetched, is left out of the
+routing graph, or whose build or checks fail is not published that week: its catalog entry, its
+releases and its `comma.json` entry stay as they were, and the other states go on. (A state whose
+job fails only on its comma side still has its phone pack published, below.) The run then ends as
+failed, so it is seen, and its summary names the states and the reasons.
+
+What that means for a phone that holds two states, as the app (0.1.44) works: the routing packs of
+both must come from one road build. In a week in which one state kept last week's pack, the catalog
+names two road builds. A phone that holds both states cannot move either to the new week: the app
+downloads the new pack and then refuses it. Following its message (remove the other state, install,
+add it again) leaves the phone with only one state, because the other state's pack in the catalog is
+still the old build. A phone that adds a second state in that week gets the same refusal. It is
+cured when the kept state catches up, normally the next Monday. Even in a normal week a phone with
+two states cannot update them one after the other: the first update is refused after its download
+for the same reason, and the way through is to remove one state, update the other and add the first
+again. With Pennsylvania alone published this cannot show yet; it is why an app item, "update all my
+states in one step", is proposed.
 
 **The comma side never holds back the phone's packs.** Every comma step (Mapd's setup, the three
-comma files, their check, `comma.json`) is kept apart: when one fails, the phone's packs and
-`catalog.json` are built, checked and published exactly as if there were no comma side, the
-published `comma.json` stays untouched, no build it names is deleted, and the workflow run ends as
-failed after publishing, with the reason in its log and summary. `publish` takes the comma files and
-`comma.json` only when the run recorded the comma side as passed (`data/out/run.json` "comma") and
-every file `comma.json` names still has the size and SHA-256 it gives, so a later manual `publish`
-cannot publish a `comma.json` whose check failed either. Every comma step has a time limit of 30
+comma files, their check, `comma.json`) is kept apart: when one fails, the state's phone pack and its
+`catalog.json` entry are built, checked and published exactly as if there were no comma side, and
+the state's job ends as failed, with the reason in its log and summary. A state's comma files and its
+`comma.json` entry are published only when its job recorded its comma side as passed and every comma
+file is the one that entry gives; otherwise `comma.json` keeps the state's published entry, which may
+then name an earlier build than `catalog.json` does (no build it names is deleted), or has no entry
+for a state whose comma files were never built. Every comma step has a time limit of 30
 minutes (`build/config.json` "comma"): a stalled step (a git fetch or a Go module download in Mapd's
 setup) is killed with everything it started and counts as that step's failure, so it cannot use up
 the job's time and hold back the phone's packs. `comma.json`'s serial is a real UTC time
@@ -147,37 +231,55 @@ the workflow run's summary page.
 
 ### Runner
 
-The repository variable `PACKS_RUNNER` picks the machine: unset (or `github`) uses GitHub's
-`ubuntu-24.04` runner; `self-hosted` uses a self-hosted Linux runner with the labels
-`self-hosted, linux, x64, beamline-packs` (for example in WSL Ubuntu 24.04 on the owner's PC; run
-`sudo sh build/setup_ubuntu.sh` there once). See the measured times and memory in the app
-repository's report of this step.
+Every job runs on GitHub's free hosted `ubuntu-24.04` machine (4 cores, 16 GB of memory); the jobs
+that build or publish free disk space first, and the routing and state jobs make sure there is swap
+(4 GB when the machine has none). No self-hosted machine and no paid runner is used. The routing and
+state jobs stop at 345 minutes, inside GitHub's 6 hours per job. California's trial run of
+2026-11-26, one state on one machine, peaked at 7.7 GB of memory (house numbers) and used 36 of the
+machine's 145 GB of disk (the app repository's `docs/next-round.md`, "Every state's packs, built on
+GitHub's machines only"). The routing job of many states builds one graph of them all on one
+machine; for all 51 states its time, memory and disk are not measured yet.
 
 ## Run it yourself (Ubuntu 24.04)
 
 ```
-sudo sh build/setup_ubuntu.sh                        # python3.12-venv, OpenJDK 25, git; gcc, pkg-config, zlib1g-dev (Mapd)
+sudo sh build/setup_ubuntu.sh                        # python3.12-venv, OpenJDK 25, git, osmium-tool; gcc, pkg-config, zlib1g-dev (Mapd)
 python3 build/weekly.py setup                        # the builders' virtual environments, the map tools, Mapd
-python3 build/weekly.py run --store ~/packs-inputs   # build and check; the site is in data/out/site
+python3 build/weekly.py run --store ~/packs-inputs [--previous-catalog ~/packs-site/catalog/catalog.json]
+                                                     # build and check; the site is in data/out/site
+python3 build/weekly.py gather --results data/out/results --packs data/out/site --planned '["pa"]' --local ~/packs-site
 python3 build/weekly.py publish --local ~/packs-site --store ~/packs-inputs
 python3 packbuilder/catalog/serve_packs.py --root ~/packs-site
 python3 packbuilder/catalog/catalog_client.py get http://127.0.0.1:8765/catalog/catalog.json PA --out pa
 python3 tools/read_pack.py pa --verify
 ```
 
-About 20 GB of free disk and 7 GB of memory are enough for Pennsylvania; everything is written under
-`data/` (ignored by git).
+A local `run` builds every state of `build/config.json` "states" (or of `BEAMLINE_STATES`, such as
+`pa,oh`) in one go, their roads as one graph, and fetches each state's latest Geofabrik extract
+itself: when that file cannot be downloaded or does not match its MD5, the newest dated extract of
+the same folder that matches its own MD5 is used if its map date is at most 10 days old
+(`build/config.json` "extract_fallback"); when Geofabrik gives nothing usable at all, an extract
+kept in the store, under the same age limit. The log and `run.json` say which file was used and why.
+Leave out `--previous-catalog` the first time: every state then counts as a first publish, and every
+check that can run is required. `gather` decides what the folder gets, as the publish job does (for
+several states, list them all in `--planned`), and `publish` writes it into the folder, laid out
+like the releases. About 20 GB of free disk and 7 GB of memory are enough for Pennsylvania;
+everything is written under `data/` (ignored by git).
 
 ## Files
 
 | Path | What |
 |---|---|
-| `build/weekly.py` | the weekly build's one entry point (setup, run, publish) |
-| `build/config.json` | the states, threads, memory, the checks' thresholds, the kept inputs |
-| `build/check_routes.py`, `build/route_checks.json` | the test routes |
+| `build/weekly.py` | the weekly build's one entry point (setup, run, routing, inputs, gather, publish and the dry publish's helpers) |
+| `build/matrix.py` | the workflow's plan (states, day, publishing) and the list of fetched states |
+| `build/fetch.py` | one fetch job: the dated extracts of one shard of the states |
+| `build/config.json` | the states, threads, memory, the fetch and routing jobs' settings, the checks' thresholds, the kept inputs |
+| `build/check_routes.py`, `build/route_checks.json` | the test routes and the generated trips |
+| `build/check_state.py` | the pack against the state table |
 | `build/privacy_scan.py` | the privacy scan |
 | `build/release_to_archive.py` | a release's files to the app's pack archive |
-| `build/setup_ubuntu.sh` | the system packages (the workflow's, a self-hosted runner's and a local machine's) |
+| `build/setup_ubuntu.sh` | the system packages (the workflow's and a local machine's) |
+| `packbuilder/states/states.json` | the state table: the 50 states and the District of Columbia, made from Census files and OpenStreetMap's boundary relation ids (described in the app repository) |
 | `packbuilder/` | the pack builders (each folder has its README); `packbuilder/comma` the comma files and `comma.json` |
 | `tools/` | the pinned tool fetchers, `read_pack.py` (the pack reader) |
 | `.github/workflows/weekly.yml` | the workflow |

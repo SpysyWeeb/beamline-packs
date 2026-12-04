@@ -16,6 +16,12 @@ about a metre in the conterminous US, below what a z15 tile can show).
 
 Neighbouring states share their TIGER edges exactly, so packs clipped with
 these outlines meet without a gap or an overlap.
+
+The state is a key of the state table (packbuilder/states/states.json). One
+rule changes an outline (extent.py, drop_parts_east_of_zero): parts that lie
+wholly east of 0 degrees are left out when the outline also has parts west of
+0. Only Alaska has such parts, its islands beyond the 180th meridian; without
+the rule its box would go round the world.
 """
 import argparse
 import io
@@ -26,6 +32,9 @@ from pathlib import Path
 
 import shapefile  # pyshp
 from shapely.geometry import mapping, shape
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from extent import drop_parts_east_of_zero, states  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -53,15 +62,21 @@ def state_outline(usps: str, zip_path: Path = None):
 
 
 def write_geojson(usps: str, out: Path):
+    """Write the outline a pack is cut with; returns (Census record, the outline as written)."""
     rec, geom = state_outline(usps)
+    # The outline rule (extent.py), applied here and nowhere else: parts wholly east of 0 degrees are left
+    # out when the outline also has parts west of 0, as in the state table's bbox. Only Alaska changes: its
+    # islands beyond the 180th meridian are not in its map, and its bounds stay west of the meridian.
+    # To keep every part instead, make this line `geometry = mapping(geom)`.
+    geometry = drop_parts_east_of_zero(mapping(geom))
     out.parent.mkdir(parents=True, exist_ok=True)
     fc = {"type": "FeatureCollection", "features": [{
         "type": "Feature",
         "properties": {"STUSPS": rec["STUSPS"], "NAME": rec["NAME"], "GEOID": rec["GEOID"],
                        "source": Path(CONFIG["clip"]["file"]).name},
-        "geometry": mapping(geom)}]}
+        "geometry": geometry}]}
     out.write_text(json.dumps(fc), encoding="utf-8")
-    return rec, geom
+    return rec, shape(geometry)
 
 
 def read_poly(path: Path):
@@ -92,11 +107,11 @@ def read_poly(path: Path):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("state")
+    ap.add_argument("state", choices=sorted(states()))
     ap.add_argument("--out")
     ap.add_argument("--compare-poly", help="also report how far a Geofabrik .poly extends beyond the TIGER outline")
     a = ap.parse_args()
-    st = CONFIG["states"][a.state]
+    st = states()[a.state]
     out = Path(a.out) if a.out else REPO / "data" / "map" / "work" / "clip-v2" / f"{a.state}.geojson"
     rec, geom = write_geojson(st["usps"], out)
     print(f"{rec['NAME']}: {geom.geom_type}, bounds {[round(v, 4) for v in geom.bounds]} -> {out}")

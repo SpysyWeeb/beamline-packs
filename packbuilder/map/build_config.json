@@ -3,26 +3,6 @@
   "snapshot": "261114",
   "output_dir": "data/map/packs-v2",
   "raw_dir": "data/map/work/raw-v2",
-  "states": {
-    "pa": {
-      "name": "Pennsylvania",
-      "usps": "PA",
-      "osm": "data/osm/pennsylvania-261114.osm.pbf",
-      "poly": "data/osm/pennsylvania.poly"
-    },
-    "oh": {
-      "name": "Ohio",
-      "usps": "OH",
-      "osm": "data/osm/ohio-261114.osm.pbf",
-      "poly": "data/osm/ohio.poly"
-    },
-    "ca": {
-      "name": "California",
-      "usps": "CA",
-      "osm": "data/osm/california-261114.osm.pbf",
-      "poly": "data/osm/california.poly"
-    }
-  },
   "clip": {
     "source": "census-tiger",
     "file": "data/map/work/data/census/tl_2026_us_state.zip",

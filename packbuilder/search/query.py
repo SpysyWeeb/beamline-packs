@@ -109,6 +109,21 @@ def valid_position(lat, lon):
     return lat, lon
 
 
+def parse_bbox(text):
+    """The pack's meta bbox as exactly four finite numbers (minlat, maxlat, minlon, maxlon), else None:
+    no bbox, out_of_coverage unknown (audit F56: a short or broken value must not break position queries)."""
+    if not text:
+        return None
+    parts = str(text).split(",")
+    if len(parts) != 4:
+        return None
+    try:
+        v = tuple(float(x) for x in parts)
+    except ValueError:
+        return None
+    return v if all(math.isfinite(x) for x in v) else None
+
+
 def poi_cell(lat: float, lon: float) -> int:
     """Grid cell of the poi_prefix table (0.1 degree; same formula as build.py)."""
     return (math.floor(lat * 10) + 900) * 4000 + math.floor(lon * 10) + 1800
@@ -157,7 +172,7 @@ class SearchEngine:
         self.cat_id_by_code = {v: k for k, v in self.cat_code.items()}
         self.meta = dict(self.db.execute("SELECT key, value FROM meta"))
         # pack coverage (state bounding box): minlat, maxlat, minlon, maxlon
-        self.bbox = tuple(float(x) for x in self.meta["bbox"].split(",")) if self.meta.get("bbox") else None
+        self.bbox = parse_bbox(self.meta.get("bbox"))
         tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         self.has_poi_prefix = "poi_prefix" in tables
         self.has_lines = "street_line" in tables
@@ -420,8 +435,9 @@ class SearchEngine:
             pass
         return rows
 
-    def fts_match(self, options: list[list[str]], partial: bool, last_raw: str | None) -> str:
-        """FTS5 query: AND of positions, OR of alternatives; last word as prefix."""
+    def fts_match(self, options: list[list[str]], partial: bool, last_raw: str | None, whole_last=()) -> str:
+        """FTS5 query: AND of positions, OR of alternatives; last word as prefix. whole_last: more alternatives of
+        the last word, as whole words even when it is a prefix (the folded plural of a half-typed word)."""
         parts = []
         for i, opts in enumerate(options):
             alts = [fts_quote(o) for o in opts]
@@ -429,6 +445,8 @@ class SearchEngine:
                 alts = [a + "*" for a in alts]
                 if last_raw and last_raw not in opts:
                     alts.append(fts_quote(last_raw) + "*")
+            if i == len(options) - 1:
+                alts += [fts_quote(w) for w in whole_last if w not in opts]
             parts.append(alts[0] if len(alts) == 1 else "(" + " OR ".join(alts) + ")")
         return " AND ".join(parts)
 
@@ -732,6 +750,24 @@ class SearchEngine:
         return out
 
     # ------------------------------------------------------------------ scoring helpers
+    def plural_fold(self, word: str) -> str:
+        """A query word with its plural folded by ranking.json plural_fold ('donuts' -> 'donut', 'fries' -> 'fry',
+        'churches' -> 'church', 'glasses' -> 'glass'); a short word, or one that ends as a singular does ('bus',
+        'tennis', 'glass'), as it is; every word as it is without the rule."""
+        rule = self.rk.get("plural_fold")
+        if not rule or len(word) < rule["min_length"] or any(word.endswith(e) for e in rule["keep_endings"]):
+            return word
+        for e in rule["endings"]:
+            if word.endswith(e["from"]) and len(word) >= e.get("min_length", 0):
+                return word[:len(word) - len(e["from"])] + e["to"]
+        return word
+
+    @staticmethod
+    def has_word(row, word: str) -> bool:
+        """Whether one of the row's names has word as a whole word."""
+        keys = [row[R_KEY]] + ((row[R_ALT] or "").split("|") if row[R_ALT] else [])
+        return any(word in k.lstrip("~").split() for k in keys if k)
+
     @staticmethod
     def name_tier(q: str, row) -> str | None:
         if not q:
@@ -858,7 +894,39 @@ class SearchEngine:
         if conn:
             variants.append((whole, True))
         else:
-            if len(head) >= 2 and not whole_known:
+            town_zip = False
+            zip_split = len(head) >= 3 and not whole_known and re.fullmatch(r"\d{5}", head[-1]) is not None
+            if zip_split:
+                # the words before the ZIP that are themselves a place or a known name ('west chester, pa 19380',
+                # 'university of pittsburgh 15213') stay the head and the ZIP the place, as below (this split would
+                # read the last of them as the town: Chester, Pittsburgh)
+                before = Phrase(head[:-1], False, self.stop)
+                zip_split = not (self._known_phrase(before.key) or self.place_lookup(before.key, user, suffixes=False))
+            if zip_split:
+                # '123 peach st, erie, pa 16501', '123 peach st erie 16501': a ZIP that ends the words after a town
+                # is part of the place; the head is the words before the town, the town and the ZIP are both
+                # context places (the town first: it is the anchor)
+                for k in (3, 2, 1):
+                    if len(head) - k - 1 < 1:
+                        continue
+                    town = Phrase(head[-1 - k:-1], False, self.stop)
+                    rest = Phrase(head[:-1 - k], False, self.stop)
+                    if len(town.key) < 3:
+                        continue
+                    rest_typed = bool(self.category_lookup(rest.key) or self.brand_lookup(rest.key))
+                    pl = [r for r in self.place_lookup(town.key, user, suffixes=False)
+                          if r[R_TYPE] in S["context_place_types"] or rest_typed]
+                    if not pl:
+                        continue
+                    zp = [r for r in self.place_lookup(head[-1], user, suffixes=False) if r[R_TYPE] == "zip"]
+                    ctx_places = pl[:1] + zp[:1] + pl[1:]
+                    labels.append({"text": " ".join(head[-1 - k:-1]), "as": "place", "match": pl[0][R_NAME]})
+                    if zp:
+                        labels.append({"text": head[-1], "as": "place", "match": zp[0][R_NAME]})
+                    variants.append((rest, True))
+                    town_zip = True
+                    break
+            if len(head) >= 2 and not whole_known and not town_zip:
                 for k in (3, 2, 1):
                     if len(head) - k < 1:
                         continue
@@ -996,11 +1064,24 @@ class SearchEngine:
                 return      # 'gas' far outside the pack: nothing nearby, and name matches would be junk
             name_scale = W["name_when_category_or_brand"] if exact_class else (
                 W["name_when_category_or_brand_prefix"] if (cats or brands) else 1.0)
+            # plurals (ranking.json plural_fold): each word's folded form is an alternative of it, for the FTS
+            # candidates and the tiers ('donuts' finds 'Donut Connection'); a row's tier is the better of the two.
+            # A last word that may be half typed is a prefix, but its folded form only a whole word: 'cars' must
+            # not become the prefix 'car' (Carnegie, Carroll)
+            last_open = ph.partial and not fuzzy
+            folded = [list(dict.fromkeys(o + ([] if last_open and i == len(options) - 1 else
+                                              [self.plural_fold(a) for a in o]))) for i, o in enumerate(options)]
+            whole_last = list(dict.fromkeys(self.plural_fold(a) for a in options[-1])) if last_open else []
+            key_fold = " ".join(self.plural_fold(b) for b in best)
+            fold_last = self.plural_fold(best[-1]) if last_open else best[-1]
             if not fuzzy and ph.partial and len(best) == 1 and len(key_raw) <= S["short_prefix_chars"]:
                 rows = self.short_prefix_candidates(key_raw, v_anchor)
             else:
-                rows = self._fts(self.fts_match(options, ph.partial and not fuzzy, ph.last_raw if not fuzzy else None),
-                                 v_anchor)
+                rows = self._fts(self.fts_match(folded, ph.partial and not fuzzy, ph.last_raw if not fuzzy else None,
+                                                whole_last), v_anchor)
+            if key_fold != key and any(self.name_tier(key, r) == "exact" for r in rows):
+                # a name that is exactly the typed words ('st marys': Saint Marys) is not read as a plural
+                folded, key_fold = options, key
             cb = ctx_bonus(rows) if use_ctx else {}
             cat_codes = {self.cat_code[c] for c in cats}
             generic = {t for (t,) in self.db.execute(
@@ -1011,10 +1092,14 @@ class SearchEngine:
                     # that category ('Rest Area' for 'rest ar'), ranks as a category hit (by
                     # distance), not by its generic name from 250 km away
                     continue
-                tier = self.fuzzy_tier(options, r) if fuzzy else self.name_tier(key, r)
+                tier = self.fuzzy_tier(folded, r) if fuzzy else self.name_tier(key, r)
+                order = ["exact", "exact_alt", "prefix", "word_prefix", "contains", None]
+                if not fuzzy and key_fold != key and (fold_last == best[-1] or self.has_word(r, fold_last)):
+                    t3 = self.name_tier(key_fold, r)
+                    if order.index(t3) < order.index(tier):
+                        tier = t3
                 if prefix_ok and key_raw != key:
                     t2 = self.name_tier(key_raw, r)
-                    order = ["exact", "exact_alt", "prefix", "word_prefix", "contains", None]
                     if order.index(t2) < order.index(tier):
                         tier = t2
                 if tier is None:
@@ -1084,6 +1169,33 @@ class SearchEngine:
             results = self.crossings(text, user)[:limit]
             if results:
                 labels.append({"text": text.strip(), "as": "crossing", "match": results[0]["title"]})
+        # S4: a place the words name that is not a municipality or a county (a town or village in a township, a
+        # hamlet, a neighbourhood, a ZIP) is no row's municipality: a row is in it when it lies in the place's box
+        # or the pack links the row to it (context: its postal town or ZIP, or a populated place near it); not in
+        # it when it is more than search.in_place_far_km from the box of each such place; else not known (None)
+        others = [(c_[R_ID], self.bbox_of(c_[R_ID]) or (c_[R_LAT], c_[R_LAT], c_[R_LON], c_[R_LON]))
+                  for c_ in ctx_places[:3] if c_[R_MUNI] != c_[R_ID] and c_[R_TYPE] != "county"]
+
+        def in_place(r):
+            if not ctx_ids:
+                return None
+            if r[R_MUNI] in ctx_ids or r[R_COUNTY] in ctx_ids or r[R_ID] in ctx_ids:
+                return True
+            if not others:
+                return False
+            lat, lon = r[R_LAT], r[R_LON]
+            if any(bb[0] <= lat <= bb[1] and bb[2] <= lon <= bb[3] for _, bb in others):
+                return True
+            ids = [pid for pid, _ in others]
+            if self.db.execute(f"SELECT 1 FROM context WHERE entry_id = ? AND place_id IN ({','.join('?' * len(ids))}) "
+                               "AND weight > 0 LIMIT 1", (r[R_ID], *ids)).fetchone() is not None:
+                return True
+            far = S["in_place_far_km"]
+            if all(haversine_km(lat, lon, min(max(lat, bb[0]), bb[1]), min(max(lon, bb[2]), bb[3])) > far
+                   for _, bb in others):
+                return False
+            return None
+
         for c in ranked:
             if len(results) >= limit:
                 break
@@ -1124,7 +1236,11 @@ class SearchEngine:
             res = {"id": r[R_ID], "kind": kind, "title": title, "subtitle": sub, "category": cat,
                    "type": r[R_TYPE], "lat": rlat, "lon": rlon,
                    "distance_km": round(d, 2) if d is not None else None, "brand_id": r[R_BRAND],
-                   "score": round(c.score, 4), "how": c.how, "tier": c.tier}
+                   "score": round(c.score, 4), "how": c.how, "tier": c.tier,
+                   # whether the entry is in the place the words name (its municipality or county is one of the
+                   # context places, or it is one; in_place above); None when the words name no place or it is
+                   # not known
+                   "in_place": in_place(r)}
             if p["house"] and kind == "street":
                 res["house_number"] = p["house"]
                 res["street_name"] = r[R_NAME]
