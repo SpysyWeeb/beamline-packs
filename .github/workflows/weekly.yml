@@ -1101,8 +1101,10 @@ jobs:
       - name: Publish
         run: python3 build/weekly.py publish --github --store-release inputs --inputs data/in/inputs --shared-inputs data/in/shared
 
+      # also when the job is cancelled or runs into its time limit: drafts a publish left behind are
+      # removed either way (never a release that a published catalog names)
       - name: Remove unpublished drafts
-        if: failure()
+        if: failure() || cancelled()
         run: python3 build/weekly.py cleanup-drafts
 
       - name: The token's requests left (end)

@@ -80,7 +80,7 @@ licences above apply to the packs.
 
 ## How the weekly build works
 
-A chain of jobs on GitHub's free `ubuntu-24.04` machines (`.github/workflows/weekly.yml`, whose first
+A chain of jobs on GitHub's free hosted machines (`.github/workflows/weekly.yml`, whose first
 lines list them), with one entry point for the building (`build/weekly.py`):
 
 1. **Privacy scan** (`build/privacy_scan.py`, required, in the first job and in every state's job):
@@ -100,9 +100,13 @@ lines list them), with one entry point for the building (`build/weekly.py`):
 3. **Inputs.** The fetch jobs (`build/fetch.py`) get each state's extract of the run's day from
    Geofabrik (`<state>-YYMMDD.osm.pbf`, checked against its MD5, and its `.poly`): at most 8 states a
    machine and 4 machines at once, one file at a time with a pause between files, never a folder
-   listing or a "latest" file. Geofabrik refuses some of GitHub's machines; a state that a machine
-   could not fetch (refused, the file not there yet, a failed download) is tried again by the next
-   level on a fresh machine, up to four levels. Each fetched extract is handed on to the later jobs;
+   listing or a "latest" file. Geofabrik refuses connections from part of the machines GitHub gives
+   for its standard label: in the trial runs of 2026-12-04 every refused machine was one GitHub
+   hosts in Amazon's cloud, and every machine that connected was one it hosts in Microsoft's. The
+   first job and the fetch jobs therefore run on GitHub's free ARM machines (`ubuntu-24.04-arm`),
+   which connected in those runs. That is an observation, not a promise, so a state that a machine
+   could not fetch (refused, the file not there yet, a failed download) is still tried again by the
+   next level on a fresh machine, up to four levels. Each fetched extract is handed on to the later jobs;
    its header's replication date is the pack's OpenStreetMap date. A state that no level fetched
    keeps last week's pack (below): the workflow never builds from an older copy of an extract. The
    `inputs` job refreshes the shared inputs once for the run and builds Mapd's program once (when it
@@ -231,7 +235,8 @@ the workflow run's summary page.
 
 ### Runner
 
-Every job runs on GitHub's free hosted `ubuntu-24.04` machine (4 cores, 16 GB of memory); the jobs
+Every job runs on one of GitHub's free hosted machines: `ubuntu-24.04` (4 cores, 16 GB of memory),
+or `ubuntu-24.04-arm` for the first job and the fetch jobs, which run only Python; the jobs
 that build or publish free disk space first, and the routing and state jobs make sure there is swap
 (4 GB when the machine has none). No self-hosted machine and no paid runner is used. The routing and
 state jobs stop at 345 minutes, inside GitHub's 6 hours per job. California's trial run of
