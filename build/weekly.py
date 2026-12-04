@@ -92,7 +92,9 @@ A run of one state (the workflow's job per state) takes what other jobs of the s
                         snapshot.
   --routing-from DIR    the state's routing pack from DIR/<state>/ instead of building the routing part;
                         DIR/routing-report.json, the routing build's report, must say its cut is "ok". A
-                        missing folder or report, or another cut, fails the run.
+                        missing folder or report, or another cut, fails the run. The routing builder's
+                        config step (step routing-config) then writes the build config the route check's
+                        engine config starts from, which the routing job does not hand over.
   --created-utc T       the packs' creation time (YYYY-MM-DDThh:mm:ssZ) instead of this run's start, so every
                         pack of one workflow run has the same version.
   --shared-inputs DIR   the shared inputs the inputs command refreshed (DIR/shared-inputs.json) are put over
@@ -1877,6 +1879,10 @@ def cmd_run(a) -> None:
         if routing_from is not None:
             stage = "routing"
             take_routing_packs(run, routing_from)
+            # The routing job hands over its packs, not its build config (data/routing/build/valhalla.json),
+            # which the route check's engine config starts from (packbuilder/routing/packs.py runtime_config):
+            # the builder's config step writes it here, before any build time is spent.
+            step(run, "routing-config", [py("routing"), "packbuilder/routing/build.py", "config"], base_env(run))
         stage = "inputs"
         if shared_from is None:
             refresh_inputs(run, idx)
