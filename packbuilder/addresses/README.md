@@ -113,9 +113,11 @@ time; on a hosted build machine that write is lost with the machine. A state tha
 not in the committed file therefore has no SHA-256 to match on its first download;
 after that the weekly build reuses the copy it keeps in its `inputs` release. Every
 download is still checked: it must have the length the server announced and, for a
-`.zip`, be a readable zip (every member's CRC), or it is tried again like a network
-error; a `.zip` left in the download folder by an earlier run that fails this test is
-deleted and fetched again. The NAD range download checks only its total size.
+`.zip`, be a readable zip (every member's CRC), or it is asked for again past the
+server's cache, with a query string the cache has not stored (a cache can keep an error
+page for one address for hours); a `.zip` left in the download folder by an earlier run
+that fails this test is deleted and fetched again. The NAD range download checks only
+its total size.
 
 Normalisation edits change street keys: after editing `addrlib/us_street_norm.json`
 re-run `tiger` and `build` (`run.py --force tiger build`).

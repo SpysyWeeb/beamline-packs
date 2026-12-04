@@ -6,8 +6,9 @@ Files land in data/addresses/download/. Each file's size and SHA-256 are written
 to packbuilder/addresses/sources.lock.json; when a lock entry exists, a
 re-download that does not match it fails loudly (upstream changed the file).
 A download is kept only when it has the length the server announced and, if its name ends in .zip,
-is a readable zip (every member's CRC); otherwise it is tried again like a network error. A .zip left
-in the download folder by an earlier run that fails that test is deleted and fetched again.
+is a readable zip (every member's CRC); otherwise it is asked for again past the server's cache (with a
+query string the cache has not stored). A .zip left in the download folder by an earlier run that fails
+that test is deleted and fetched again.
 The NAD text file (8.5 GB) is fetched with up to 4 parallel HTTP range
 requests into part files, so an interrupted download resumes.
 
@@ -107,24 +108,32 @@ def fetch_simple(url: str, dest: Path, retries: int = 4, counts: CensusCounts | 
     tmp = dest.with_name(dest.name + ".part")
     start = time.time()
     last = None
+    past_cache = False
     for attempt in range(retries):
+        # A cache in front of the server can keep an error page for one address and give it to everyone for
+        # hours; after a wrong answer, the address with a query string the cache has not stored reaches the server.
+        ask = f"{url}{'&' if '?' in url else '?'}retry={attempt}" if past_cache else url
+        fault = None
         try:
-            req = urllib.request.Request(url, headers=UA)
+            req = urllib.request.Request(ask, headers=UA)
             with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
                 shutil.copyfileobj(r, f, 1 << 20)
                 announced = r.headers.get("Content-Length")
             # http.client ends a body cut short without an error, and an error page can come with status 200
             got = tmp.stat().st_size
             if announced is not None and got != int(announced):
-                raise ValueError(f"{got} bytes arrived but the server announced {announced}")
-            fault = zip_fault(tmp) if dest.name.endswith(".zip") else None
+                fault = f"{got} bytes arrived but the server announced {announced}"
+            elif dest.name.endswith(".zip"):
+                fault = zip_fault(tmp)
             if fault:
                 raise ValueError(fault)
             tmp.replace(dest)
         except Exception as e:  # network hiccups, a cut-off or wrong file: retry
             last = e
             tmp.unlink(missing_ok=True)
-            print(f"  retry {attempt + 1} for {dest.name}: {e}", flush=True)
+            past_cache = past_cache or bool(fault)
+            note = "; asking again past the server's cache" if fault and attempt + 1 < retries else ""
+            print(f"  retry {attempt + 1} for {dest.name}: {e}{note}", flush=True)
             time.sleep(5 * (attempt + 1))
             continue
         if counts is not None:
