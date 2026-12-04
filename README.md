@@ -131,9 +131,10 @@ lines list them), with one entry point for the building (`build/weekly.py`):
    still fit together. For the same reason a publishing run builds the whole configured list, never
    a part of it, which would get a graph build that matches no other published state. One graph for
    all states is the choice made on 2026-12-04, provided the graph of all 51 states fits one of
-   GitHub's free machines, which is not measured yet; if it does not, the alternatives are graphs of
-   regional groups (states of two groups cannot share a phone, and a trip past a group's edge works
-   only about 19 km into the next group) or one graph per state (one state per phone).
+   GitHub's free machines; a rehearsal on 2026-12-04 showed that it does (its figures are at the end
+   of this section). Should it stop fitting, the alternatives are graphs of regional groups (states
+   of two groups cannot share a phone, and a trip past a group's edge works only about 19 km into
+   the next group) or one graph per state (one state per phone).
 5. **Build, one job per state** (at most 8 at once; pinned versions, as the builders pin them): the
    map (`packbuilder/map`), the search index (`packbuilder/search`), the house numbers
    (`packbuilder/addresses`), the pack with the state's routing pack from the routing job
@@ -247,7 +248,9 @@ state jobs stop at 345 minutes, inside GitHub's 6 hours per job. California's tr
 2026-11-26, one state on one machine, peaked at 7.7 GB of memory (house numbers) and used 36 of the
 machine's 145 GB of disk (the app repository's `docs/next-round.md`, "Every state's packs, built on
 GitHub's machines only"). The routing job of many states builds one graph of them all on one
-machine; for all 51 states its time, memory and disk are not measured yet.
+machine. For all 51 states a rehearsal on 2026-12-04 took 173 minutes (building the tiles 120 of
+them), with 7.8 GB of private memory at its peak inside a memory group of 13 GB, and the free disk
+never under 34 GB; the 51 routing packs are 22.8 GB together, the largest Texas's at 1.48 GB.
 
 ## Run it yourself (Ubuntu 24.04)
 
