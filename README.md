@@ -129,11 +129,11 @@ lines list them), with one entry point for the building (`build/weekly.py`):
    the graph, and so is a state whose cut fails; the others go on. When the routing job fails, no
    state's job runs and nothing is published that week: every phone keeps last week's packs, which
    still fit together. For the same reason a publishing run builds the whole configured list, never
-   a part of it, which would get a graph build that matches no other published state. Whether the
-   graph of all 51 states fits one of GitHub's free machines is not measured yet, and this choice is
-   still open; the alternatives are graphs of regional groups (states of two groups cannot share a
-   phone, and a trip past a group's edge works only about 19 km into the next group) or one graph
-   per state (one state per phone).
+   a part of it, which would get a graph build that matches no other published state. One graph for
+   all states is the choice made on 2026-12-04, provided the graph of all 51 states fits one of
+   GitHub's free machines, which is not measured yet; if it does not, the alternatives are graphs of
+   regional groups (states of two groups cannot share a phone, and a trip past a group's edge works
+   only about 19 km into the next group) or one graph per state (one state per phone).
 5. **Build, one job per state** (at most 8 at once; pinned versions, as the builders pin them): the
    map (`packbuilder/map`), the search index (`packbuilder/search`), the house numbers
    (`packbuilder/addresses`), the pack with the state's routing pack from the routing job
@@ -182,12 +182,16 @@ lines list them), with one entry point for the building (`build/weekly.py`):
    deleted. Only after the draft of every state it names is complete are the drafts made public and
    `catalog.json` uploaded, so a phone never sees a catalog that names files not yet there. If the
    catalog upload fails, the published catalog is read back before anything is undone, and the
-   releases are set back to drafts only when it is verifiably the earlier one. `comma.json` follows:
+   releases are set back to drafts only when it is verifiably the earlier one; when none is left
+   (GitHub replaces a file by deleting it first), the earlier one is put back. `comma.json` follows:
    one that fails its own check is left as it was, while the phone packs are published and the run
    ends as failed. Pruning keeps the newest two builds of each state and never deletes one that
    `catalog.json` or `comma.json` names; then the inputs the published states used are saved to
    `inputs`. The job can be run again. GitHub calls that can safely be repeated are tried again, and
-   the job waits when the token's requests for the hour run low. Its report (each state published or
+   the job waits when the token's requests for the hour run low; the waiting after failures is
+   capped (45 minutes before the drafts are made public, 45 from then on), so an outage ends the job
+   by itself, as failed. Drafts that a failed or cancelled job leaves behind are deleted, never a
+   release that a published catalog names. Its report (each state published or
    kept and why, the catalogs before and after) is on the run's summary page and kept with the run.
 
    **Dry publish.** Every other run (not on `main`, or "publish" not ticked) ends in a dry publish
@@ -214,7 +218,7 @@ cured when the kept state catches up, normally the next Monday. Even in a normal
 two states cannot update them one after the other: the first update is refused after its download
 for the same reason, and the way through is to remove one state, update the other and add the first
 again. With Pennsylvania alone published this cannot show yet; it is why an app item, "update all my
-states in one step", is proposed.
+states in one step", is chosen for the app (not built yet).
 
 **The comma side never holds back the phone's packs.** Every comma step (Mapd's setup, the three
 comma files, their check, `comma.json`) is kept apart: when one fails, the state's phone pack and its

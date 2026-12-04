@@ -68,8 +68,9 @@ publish  What gather decided, in phases: every file checked again; a complete dr
          safely be repeated is tried up to four times on a rate limit, a server error or a network
          failure, and publish waits for the token's next hour (at most 65 minutes) when the requests left
          are fewer than a state's draft or the switch may take (at least 150). The pauses after failures
-         of one command come out of 45 minutes (publish: 45 more from the switch on), the waits for the
-         token's hour are two at most: an outage ends the job by itself, red, with its report. A release
+         of one command come out of 45 minutes (publish: 45 more from the switch on, and 15 more with one
+         more token hour to set releases back after a failed switch), the waits for the token's hour are
+         two at most: an outage ends the job by itself, red, with its report. A release
          list as long as its limit (1000) may be cut short: nothing is decided on it.
          --local DIR: the same into a folder laid out like GitHub Releases (DIR/<tag>/ holding hard links
          of the files, DIR/catalog/catalog.json and comma.json). Its report: data/out/publish-report.json
@@ -477,13 +478,14 @@ class Store:
         (self.tmp / name).replace(dest)
 
     def index(self) -> dict:
-        """The store's index ({"assets": {name: record}}); SystemExit when what it holds is not one."""
+        """The store's index ({"assets": {name: record object}}); SystemExit when what it holds is not one."""
         if self.INDEX not in self.names():
             return {"format": "beamline-inputs/1", "assets": {}}
         p = self.tmp / ("index-" + self.INDEX)
         self.get(self.INDEX, p)
         idx = read_json_or_none(p)
-        if not (isinstance(idx, dict) and isinstance(idx.get("assets"), dict)):
+        if not (isinstance(idx, dict) and isinstance(idx.get("assets"), dict)
+                and all(isinstance(r, dict) for r in idx["assets"].values())):
             raise SystemExit("the store's index cannot be read as an index")
         return idx
 
@@ -2215,6 +2217,7 @@ SWITCH_CALLS = 7              # gh commands of the switch besides one per draft:
 HOUR_WAIT_MAX_S = 65 * 60     # the longest wait for the token's next hour
 TOKEN_HOURS_MAX = 2           # waits for the token's next hour in one command; a third is not made
 WAIT_BUDGET_S = 45 * 60       # the pauses after failures of one command (publish: again from the switch on)
+SET_BACK_BUDGET_S = 15 * 60   # the pauses of setting releases back after a failed switch, and one more token hour
 RELEASE_LIST_LIMIT = 1000     # rows of `gh release list`; a list as long as that may be cut short
 UPLOAD_ROUNDS_S = (60, 300, 600)   # a catalog upload that left the published file unknown: tried again after these
 STATE_RETRY_PAUSE_S = 60      # before a state whose draft failed is tried once more
@@ -2322,7 +2325,7 @@ def reset_waits(budget_only: bool = False) -> None:
     """A command's waits start anew; with budget_only (publish's switch) only its budget of pauses."""
     WAITS["left_s"] = WAIT_BUDGET_S
     if not budget_only:
-        WAITS.update(after_failures_s=0, token_hours=0, refused=0)
+        WAITS.update(after_failures_s=0, token_hours=0, hours_max=TOKEN_HOURS_MAX, refused=0)
 
 
 def pause_after_failure(seconds: float, why: str) -> bool:
@@ -2340,9 +2343,9 @@ def pause_after_failure(seconds: float, why: str) -> bool:
 
 def token_hour(seconds: float, why: str) -> bool:
     """A wait for the token's next hour (at most HOUR_WAIT_MAX_S), counted apart: TOKEN_HOURS_MAX in one
-    command; False, with no wait, for one more."""
-    if WAITS["token_hours"] >= TOKEN_HOURS_MAX:
-        print(f"== not waiting for the token's next hour ({why}): {TOKEN_HOURS_MAX} waits were made", flush=True)
+    command (one more for set_back); False, with no wait, for one more."""
+    if WAITS["token_hours"] >= WAITS["hours_max"]:
+        print(f"== not waiting for the token's next hour ({why}): {WAITS['token_hours']} waits were made", flush=True)
         return False
     WAITS["token_hours"] += 1
     wait(seconds, why)
@@ -3024,8 +3027,8 @@ def upload_checked(rel, path: Path, before: bytes | None) -> tuple[str, str, byt
     is read back: ("uploaded", "", new bytes) when it is the new one; ("unchanged", why, before) when it is
     the one before (or absent, as before); otherwise the upload is tried again after each pause of
     UPLOAD_ROUNDS_S that fits in the budget, and read back. When at the end the published file is absent
-    while one was published before, that one is put back once (never over other bytes). Else ("unknown",
-    what is published now, its bytes or None)."""
+    while one was published before, that one is put back once (never over other bytes) and read back
+    again, as above. Else ("unknown", what is published now, its bytes or None)."""
     new = path.read_bytes()
     try:
         rel.upload("catalog", [path], clobber=True)
@@ -3063,11 +3066,15 @@ def upload_checked(rel, path: Path, before: bytes | None) -> tuple[str, str, byt
         back.write_bytes(before)
         try:
             rel.upload("catalog", [back], clobber=True)
+            put_back = "that worked"
         except (SystemExit, OSError) as e:
-            failed += f"; putting back the {path.name} published before failed too ({error_text(e)})"
+            put_back = f"that failed ({error_text(e)})"
         now, data = read_back()
+        if data == new:                          # the first upload had landed after all
+            return "uploaded", "", new
         if data == before:
             return "unchanged", f"{failed}; the {path.name} published before was put back", before
+        now += f" at the last read, after a put-back of the {path.name} published before {put_back}"
     return "unknown", now, data
 
 
@@ -3126,6 +3133,10 @@ def report_md(rep: dict) -> str:
         lines.append(f"{name}: serial {serial(rep['before'].get(name))} before, {serial(rep['after'].get(name))} after ({done}).")
     if rep["stopped"]:
         lines.append(f"**Stopped: {cell(rep['stopped'])}**")
+    if rep.get("set_back"):
+        b = rep["set_back"]
+        lines.append(f"Set back to drafts: {b['count']}. Left public, named by no catalog: {len(b['left_public'])}"
+                     + (f" ({', '.join(b['left_public'])}; the next run handles them)" if b["left_public"] else "") + ".")
     lines += ["", "| State | Result | Why, or its comma side |", "|---|---|---|"]
     for st, s in rep["states"].items():
         comma = words.get(s.get("comma"), s.get("comma")) if s.get("comma") else ""
@@ -3149,8 +3160,10 @@ def report_md(rep: dict) -> str:
                      + (f"; the token's rate limit: {reads}" if reads else "") + ".")
     w = rep.get("waits") or {}
     if w.get("budget_used_up"):
-        lines.append(f"The waits after failures were used up ({WAIT_BUDGET_S // 60} minutes before the switch and "
-                     f"{WAIT_BUDGET_S // 60} from it): what failed after that was not tried again.")
+        lines.append(f"The waits after failures were used up ({WAIT_BUDGET_S // 60} minutes before the switch, "
+                     f"{WAIT_BUDGET_S // 60} from it" + (f", {SET_BACK_BUDGET_S // 60} to set releases back"
+                                                          if rep.get("set_back") else "")
+                     + "): what failed after that was not tried again.")
     lines.append("Seconds: " + ", ".join(f"{k} {v}" for k, v in rep["seconds"].items()) + ".")
     if rep["failed"]:
         lines.append(f"\n**Ends as failed**: {cell('; '.join(rep['failed']))}.")
@@ -3217,9 +3230,9 @@ def cmd_publish(a) -> None:
     rep = {"format": PUBLISH_REPORT_FORMAT, "mode": rel.kind, "started_utc": iso(now_utc()), "ok": False,
            "planned": g["planned"], "before": g["before"], "after": {}, "uploaded": {},
            "states": {st: {"result": "kept", "why": why} for st, why in g["kept"].items()}, "first_publish": {},
-           "comma_not_published": None, "stopped": None, "repaired": [], "leftover_tags": [], "deleted": [],
-           "inputs_saved": [], "notes": list(g.get("notes") or []), "requests": REQUESTS, "waits": {}, "seconds": {},
-           "failed": []}
+           "comma_not_published": None, "stopped": None, "set_back": None, "repaired": [], "leftover_tags": [],
+           "deleted": [], "inputs_saved": [], "notes": list(g.get("notes") or []), "requests": REQUESTS, "waits": {},
+           "seconds": {}, "failed": []}
     cands, uploaded, made_public, comma_known = dict(g["candidates"]), [], [], True
     switched = unknown = False
     dry = rel.kind == "local" and g.get("mode") == "github"   # into a seed-local folder: its releases are empty
@@ -3476,12 +3489,21 @@ def cmd_publish(a) -> None:
 
 def set_back(rel, tags: list[str], rep: dict) -> None:
     """The releases made public in a switch that failed, back to drafts (cleanup-drafts removes them); the
-    caller leaves out those the published catalogs name (a release repaired this run)."""
+    caller leaves out those the published catalogs name (a release repaired this run). Never on the
+    switch's used-up waits: its pauses get a budget of their own (SET_BACK_BUDGET_S) and it may wait once
+    more for the token's next hour. rep["set_back"]: how many were set back, and those left public (the
+    next run handles them)."""
+    WAITS["left_s"] = SET_BACK_BUDGET_S
+    WAITS["hours_max"] = max(WAITS["hours_max"], WAITS["token_hours"] + 1)
+    done, left = 0, []
     for tag in tags:
         try:
             rel.set_draft(tag, True)
+            done += 1
         except ReleaseError as x:
+            left.append(tag)
             rep["leftover_tags"].append(f"{tag} (public, named by no catalog: {error_text(x)})")
+    rep["set_back"] = {"count": done, "left_public": left}
 
 
 def prune(tags: list[str], keep: int, cat: dict, protect: list | None) -> list[str]:
