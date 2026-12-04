@@ -13,9 +13,11 @@ job takes the states of shard S in that order; a state's place among them is its
    (--osm-date) lists as fetched is done; a report of another day (left by an earlier attempt of the
    run that chose another day) does not count. When none is left, the report is written and the job
    ends.
-2. One TCP connection to Geofabrik's host (10 s). When no address of it connects (Geofabrik refuses
-   some of GitHub's machines), the report says "refused" and the job ends: the next level tries the
-   shard on another machine.
+2. Can this machine reach Geofabrik's host: one TCP connection attempt to each of its addresses (IPv4
+   and IPv6) in turn, 10 s for all of them together; the first that connects ends the check. When none
+   connects (Geofabrik refuses some of GitHub's machines), the log names each address tried with its
+   error and seconds, the report says "refused" and the job ends: the next level tries the shard on
+   another machine.
 3. For each state left, one after another: <slug>-<YYMMDD>.osm.pbf.md5, <slug>.poly and
    <slug>-<YYMMDD>.osm.pbf (the extract last, so that a missing file costs no download) from
    <geofabrik_base>/<slug>/ into OUT/<slot>/, one request at a time, with a pause of 2 s before
@@ -28,7 +30,8 @@ job takes the states of shard S in that order; a state's place among them is its
 4. A time budget (--budget-s, default config "fetch" "budget_s"): no state is started after it, and a
    download still running 10 minutes after it is given up. Such a state is left to the next level.
 5. OUT/fetched-<L>-<S>.json is written at the start and rewritten after every state:
-   {"level", "shard", "osm_date", "refused", "fetched": {state: {"file", "md5", "bytes", "seconds",
+   {"level", "shard", "osm_date", "runner": {"arch": the machine's architecture, "name": RUNNER_NAME or
+   null}, "refused", "fetched": {state: {"file", "md5", "bytes", "seconds",
    "bytes_per_s", "artifact": "extract-<state>"}}, "absent": [state], "errors": {state: why},
    "stopped": null, "budget" or "two errors in a row"}.
    As soon as a state is fetched and the report that names it is written, "s<slot>=<state>" goes to
@@ -46,6 +49,7 @@ import http.client
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import socket
@@ -66,6 +70,7 @@ PAUSE_S = 2                    # before each request but the first and but one r
 RETRY_PAUSES_S = (20, 60)      # three tries of a file
 GIVE_UP_AFTER_BUDGET_S = 600   # a download still running this long after the budget is given up
 CHUNK = 1 << 20
+FAMILIES = {socket.AF_INET: "IPv4", socket.AF_INET6: "IPv6"}
 
 clock = time.monotonic         # the tests replace these two
 sleep = time.sleep
@@ -131,14 +136,35 @@ def set_output(name: str, value: str) -> None:
 
 # ------------------------------------------------------------------ requests
 def connects(url: str) -> str | None:
-    """None when one TCP connection to the url's host opens within 10 s, else why not."""
+    """None when a TCP connection to the url's host opens: one attempt per address of the host (IPv4 and
+    IPv6), in the order the resolver gives them, 10 s for all of them together, the first that connects
+    ending the check. Else the line that says what was tried: each address, its error and its seconds."""
     parts = urllib.parse.urlsplit(url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
+    where = f"{parts.hostname} port {port}"
     try:
-        with socket.create_connection((parts.hostname, port), timeout=CONNECT_TIMEOUT_S):
-            return None
+        addresses = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)
     except OSError as e:
-        return f"{parts.hostname} port {port}: {type(e).__name__}: {e}"
+        return f"{where}: the name does not resolve ({type(e).__name__}: {e})"
+    deadline = clock() + CONNECT_TIMEOUT_S
+    tried, seen = [], set()
+    for family, kind, proto, _, address in addresses:
+        if address[0] in seen:
+            continue
+        seen.add(address[0])
+        what = f"{FAMILIES.get(family, family)} {address[0]}"
+        start = clock()
+        if start >= deadline:
+            tried.append(f"{what} not tried ({CONNECT_TIMEOUT_S} s used)")
+            continue
+        try:
+            with socket.socket(family, kind, proto) as s:
+                s.settimeout(deadline - start)
+                s.connect(address)
+            return None
+        except OSError as e:
+            tried.append(f"{what} {type(e).__name__}: {e.strerror or e} ({clock() - start:.1f} s)")
+    return f"{where}: " + "; ".join(tried)
 
 
 class Pacer:
@@ -263,8 +289,9 @@ def run(level: int, shard: int, states: list[str], osm_date: str, have: Path, ou
     base = weekly.CONFIG["geofabrik_base"].rstrip("/")
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"fetched-{level}-{shard}.json"
-    rep = {"level": level, "shard": shard, "osm_date": osm_date, "refused": False, "fetched": {}, "absent": [],
-           "errors": {}, "stopped": None}
+    rep = {"level": level, "shard": shard, "osm_date": osm_date,
+           "runner": {"arch": platform.machine(), "name": os.environ.get("RUNNER_NAME") or None},
+           "refused": False, "fetched": {}, "absent": [], "errors": {}, "stopped": None}
     write_report(path, rep)
     done = set()
     for r in reports(have, osm_date).values():

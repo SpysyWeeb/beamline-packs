@@ -1,5 +1,5 @@
 # The weekly build of the state packs (README, "How the weekly build works"), as a chain of jobs on
-# GitHub's free ubuntu-24.04 machines:
+# GitHub's free machines (ubuntu-24.04; ubuntu-24.04-arm for the jobs that talk to Geofabrik):
 #   plan          the run's states, the OpenStreetMap day of their Geofabrik files, the fetch shards, the
 #                 packs' creation time and whether this run publishes (build/matrix.py plan)
 #   fetch1..4     each state's dated extract, its .md5 and its .poly from Geofabrik (build/fetch.py): at
@@ -59,7 +59,11 @@ defaults:
 
 jobs:
   plan:
-    runs-on: ubuntu-24.04
+    # plan and the four fetch levels, the jobs that talk to Geofabrik, run on GitHub's ARM machines.
+    # Geofabrik refuses connections from part of the machines GitHub gives for the standard label; the
+    # ARM machines have connected so far. That is an observation, not a promise, so the fetch levels
+    # stay. These jobs run nothing but Python's standard library, so the architecture does not matter.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     outputs:
       states: ${{ steps.plan.outputs.states }}
@@ -85,7 +89,7 @@ jobs:
   fetch1:
     # Level 1: each shard of at most 8 states on a machine of its own, at most 4 machines at once.
     needs: plan
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -208,7 +212,7 @@ jobs:
     # machine, a file not there yet, a failed download); a shard with none left ends in seconds.
     needs: [plan, fetch1]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -338,7 +342,7 @@ jobs:
     # machine, a file not there yet, a failed download); a shard with none left ends in seconds.
     needs: [plan, fetch2]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -468,7 +472,7 @@ jobs:
     # machine, a file not there yet, a failed download); a shard with none left ends in seconds.
     needs: [plan, fetch3]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 75
     strategy:
       fail-fast: false

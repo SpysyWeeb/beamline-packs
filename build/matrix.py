@@ -17,16 +17,17 @@ plan   What this run builds and whether it publishes. It reads the run's event a
        osm_date      the day (YYMMDD) of every state's dated Geofabrik file. A given input (only with
                      publish off) is checked for its form only: a real date, not after today (UTC) and
                      at most 7 days before it.
-                     Otherwise one TCP connection to Geofabrik (10 s); when it opens, the days 1, 2 and 3
-                     before today are tried in that order, each by HEAD requests for
+                     Otherwise the fetch jobs' connection check (fetch.py: one attempt per address of
+                     Geofabrik's host, 10 s in all); when one connects, the days 1, 2 and 3 before
+                     today are tried in that order, each by HEAD requests for
                      <slug>-<day>.osm.pbf.md5 of three states of the run (the first, the middle and the
                      last of the sorted list; a run of one or two states asks for those), one second
                      apart: the first day all of them have, the newest of them at least 20 minutes old,
                      is the run's day (at most 9 requests). When Geofabrik answers and no day qualifies,
-                     plan fails and nothing is built. When it cannot be reached (no connection, or not
-                     one request answered with 200 or 404: only 403, 429, 5xx, time-outs or nothing),
-                     the day is two days before today by the clock, said in the summary with the
-                     answers that came.
+                     plan fails and nothing is built. When it cannot be reached (no address connects,
+                     or not one request answered with 200 or 404: only 403, 429, 5xx, time-outs or
+                     nothing), the day is two days before today by the clock, said in the summary with
+                     what was tried (each address, its error and seconds) or the answers that came.
        fetch_shards  [0, ..., n-1], n = the number of states over config "fetch" "shard_size", rounded up.
        created_utc   this moment with the seconds set to zero: the creation time of every pack of the run.
        stop_after    must be empty or "routing" (the run then ends after the routing job).
