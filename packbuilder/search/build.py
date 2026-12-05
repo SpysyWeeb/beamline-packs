@@ -62,6 +62,24 @@ def load_states(snapshot: str = DEFAULT_SNAPSHOT, table: str = STATES_TABLE) -> 
     return states
 
 
+def table_box(state: str, outline_bounds, table: str = STATES_TABLE) -> list | None:
+    """The box the search part covers when it is not the state outline's own: the state table's bbox
+    [west, south, east, north] when the outline's box (outline_bounds: west, south, east, north) is 180
+    degrees wide or more, else None. The map's rule (packbuilder/map/extent.py, extent_for): Alaska's
+    outline runs from -180 to 180, as its islands beyond the 180th meridian lie at longitudes of 172 to
+    180 east, so a box round it goes round the world; the table's bbox leaves those islands out
+    (packbuilder/states/README.md). The search part then keeps nothing outside that box, and its meta
+    bbox is that box. The table is read only then."""
+    if outline_bounds[2] - outline_bounds[0] < 180:
+        return None
+    try:
+        with open(table, encoding="utf-8") as f:
+            west, south, east, north = (float(v) for v in json.load(f)["states"][state]["bbox"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        sys.exit(f"state table {table}: no usable bbox for {state} ({type(exc).__name__}: {exc})")
+    return [west, south, east, north]
+
+
 # The weekly build (the packs repository) sets BEAMLINE_SNAPSHOT (YYMMDD) to the date of its extracts.
 _SNAP = os.environ.get("BEAMLINE_SNAPSHOT")
 if _SNAP and not (len(_SNAP) == 6 and _SNAP.isdigit()):
@@ -469,6 +487,26 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     if state_poly is None:
         state_poly = cut_outline()
         state_src = "Geofabrik .poly (state boundary relation not assembled)"
+    # An outline whose box runs round the world (Alaska): the search part keeps only what lies in the state
+    # table's bbox (table_box). The outline and every boundary that reaches beyond that box are cut to it,
+    # so each step below drops what lies beyond the box as it drops what lies outside the state; only the
+    # traffic lights, which are kept wherever they are in the extract, are cut to the box by themselves.
+    cover = table_box(state, state_poly.bounds)
+    if cover is not None:
+        whole_state, whole_bgeoms = state_poly, bgeoms.copy()
+        cover_poly = shapely.box(*cover)
+        state_poly = shapely.intersection(state_poly, cover_poly)
+        cut = ~shapely.covered_by(bgeoms, cover_poly)
+        bgeoms[cut] = shapely.intersection(bgeoms[cut], cover_poly)
+
+        def beyond_box(xs, ys) -> np.ndarray:
+            """True for each point outside the box that lies in the state's whole outline: kept before
+            the box was taken, left out now (counted for the build log)."""
+            xs, ys = np.asarray(xs, dtype=np.float64), np.asarray(ys, dtype=np.float64)
+            res = ~((xs >= cover[0]) & (xs <= cover[2]) & (ys >= cover[1]) & (ys <= cover[3]))
+            if res.any():
+                res[res] = shapely.contains_xy(whole_state, xs[res], ys[res])
+            return res
     shapely.prepare(state_poly)
 
     # either list may be empty: the District of Columbia has no county and no municipality
@@ -476,6 +514,11 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     county_polys = [bgeoms[i] for i in county_idx]
     muni_polys = [bgeoms[i] for i in muni_idx]
     lap(f"boundaries: {len(county_idx)} counties, {len(muni_idx)} municipalities ({state_src})")
+    if cover is not None:
+        areas = set(county_idx + muni_idx)
+        whole_counties, whole_munis = geo.admin_areas(B, whole_bgeoms, whole_state)
+        box_left = {"counties and municipalities": len(set(whole_counties + whole_munis) - areas)}
+        areas_cut = [B[i]["tags"]["name"] for i in sorted(areas) if cut[i]]
 
     def locate(lons, lats):
         lons = np.asarray(lons, dtype=np.float64)
@@ -539,6 +582,8 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     plon = np.array([p["lon"] for p in P])
     plat = np.array([p["lat"] for p in P])
     pin_state = shapely.contains_xy(state_poly, plon, plat) if len(P) else np.array([], bool)
+    if cover is not None:
+        box_left["place nodes"] = int(beyond_box(plon, plat).sum())
     pm, pc = locate(plon, plat)
     place_by_muni_key = collections.defaultdict(list)
     for j, p in enumerate(P):
@@ -633,6 +678,12 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     a_in = (am >= 0) | (ac >= 0) | a_only
     only_state["address_points"] = int(a_only.sum())
     lap(f"addresses located: {len(alon)} points, {int(a_in.sum())} inside the state")
+    if cover is not None:
+        a_left = beyond_box(alon, alat)
+        box_left["address points"] = int(a_left.sum())
+        # the ZIP entries lost: 3 located points or more with the points left out, fewer without them
+        had, has = (collections.Counter(apc[m & (apc > 0)].tolist()) for m in (a_in | a_left, a_in))
+        box_left["ZIP codes"] = sum(n >= 3 and has[code] < 3 for code, n in had.items())
 
     # ZIP places
     zip_eid = {}
@@ -699,6 +750,8 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     del coords
     vm, vc = locate(vx, vy)
     lap(f"road vertices located: {len(vx)}")
+    if cover is not None:   # the roads with a point left out
+        box_left["roads"] = len(np.unique(widx[beyond_box(vx, vy)]))
     nm = len(muni_polys) + 1
     # locality code per vertex (geo.locality_codes): municipality, else county (offset nm), else the
     # code of "only in the state" (nm + number of counties), else -1 (outside the state: dropped)
@@ -857,7 +910,12 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
 
     # ---------------- the traffic lights (signals.py) ----------------
     # (an extract made before them has none: the table stays empty)
-    signal_rows = sorted({(traffic_signals.cell(lat, lon), round(lat, 7), round(lon, 7)) for lon, lat in ex.get("signals", [])})
+    lights = ex.get("signals", [])
+    if cover is not None:
+        n_lights = len(lights)
+        lights = [(lon, lat) for lon, lat in lights if cover[0] <= lon <= cover[2] and cover[1] <= lat <= cover[3]]
+        box_left["traffic lights"] = n_lights - len(lights)
+    signal_rows = sorted({(traffic_signals.cell(lat, lon), round(lat, 7), round(lon, 7)) for lon, lat in lights})
     lap(f"signals: {len(signal_rows)} traffic lights")
 
     # ---------------- the lines of the streets (lines.py) ----------------
@@ -924,6 +982,8 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     olat = np.array([p["lat"] for p in POI])
     om, oc = locate(olon, olat)
     o_only = geo.only_in_state(olon, olat, om, oc, state_poly)
+    if cover is not None:
+        box_left["POIs"] = int(beyond_box(olon, olat).sum())
     # dedupe: same name key + primary category within ~150 m (node and area of one place)
     seen_cell = {}
     brand_rows = {}
@@ -1042,6 +1102,11 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
             only_state["pois"] += 1
     lap(f"pois: {n_poi} (dropped {n_dup} node/area duplicates; {n_in_park} natural places in "
         f"{len(PARKS)} named parks)")
+    if cover is not None:
+        print(f"    the state's outline runs round the world ({whole_state.bounds[2] - whole_state.bounds[0]:.1f} "
+              f"degrees wide): only what lies in the state table's bbox {cover} is kept; left out of the "
+              "outline: " + ", ".join(f"{n} {kind}" for kind, n in box_left.items())
+              + "; cut at the box: " + (", ".join(areas_cut) or "no county or municipality"))
 
     # ---------------- nearby populated places as extra context ----------------
     pop_types = {"city", "town", "village", "hamlet", "suburb", "neighbourhood", "quarter", "borough"}
@@ -1233,6 +1298,8 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         db.executemany("INSERT INTO spell_del VALUES (?,?)", drows)
         db.executemany("INSERT INTO vocab_tri(rowid, word) VALUES (?,?)",
                        ((i, w) for i, w, c in vrows if len(w) >= p["trigram_fallback_from_chars"]))
+        # the state boundary's box, or the state table's bbox where that box runs round the world (table_box)
+        box_w, box_s, box_e, box_n = state_poly.bounds if cover is None else cover
         meta = {
             "schema_version": SCHEMA_VERSION, "state": cfg["abbr"], "state_name": cfg["name"],
             "osm_source": rel(path(cfg["pbf"])), "osm_timestamp": ex.get("timestamp") or "",
@@ -1242,9 +1309,9 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
             "normalize": "normalize.py + abbreviations.json",
             "license": "Map data (c) OpenStreetMap contributors, ODbL 1.0",
             "third_party_notices": rb.doc["attribution"] + "\n\n" + rb.doc["attribution_license"],
-            "bbox": ",".join(f"{v:.5f}" for v in (state_poly.bounds[1], state_poly.bounds[3],
-                                                    state_poly.bounds[0], state_poly.bounds[2])),
-            "bbox_order": "minlat,maxlat,minlon,maxlon (state boundary)",
+            "bbox": ",".join(f"{v:.5f}" for v in (box_s, box_n, box_w, box_e)),
+            "bbox_order": "minlat,maxlat,minlon,maxlon (state boundary)" if cover is None else
+                          "minlat,maxlat,minlon,maxlon (the state table's bbox: the state boundary's box runs round the world)",
             "poi_prefix_cell": "cell = (floor(lat*10)+900)*4000 + floor(lon*10)+1800; p3 = first 3 characters of name_key",
             "street_line": "1: lines.py (varint line count; per line varint point count, then zigzag varint lat and lon "
                            "steps of 1e-5 degree from the point before, the first from 0,0)",

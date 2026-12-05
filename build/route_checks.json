@@ -251,5 +251,24 @@
     "ref_km": 7.654
    }
   ]
+ },
+ "generated_places": {
+  "_comment": "build/check_routes.py --generated-from plans five trips from a state's most important place to the next five. In a state whose towns are not all joined by road those six are often towns no road reaches, where no route is the right answer, so the check would fail for the wrong reason (Alaska's trips all started on an island in the Bering Sea; Hawaii's mixed its islands). Such a state names the six places here, all on one road system: the first is the start, the next five the ends, each the most important place of the search part with exactly that name (not a county or a ZIP area). The trips pass as the generated ones do; a name the search part does not have fails the check.",
+  "ak": [
+   "Anchorage",
+   "Fairbanks",
+   "Wasilla",
+   "Palmer",
+   "Kenai",
+   "Homer"
+  ],
+  "hi": [
+   "Honolulu",
+   "Pearl City",
+   "Mililani",
+   "Kapolei",
+   "Waianae",
+   "Hawaii Kai"
+  ]
  }
 }

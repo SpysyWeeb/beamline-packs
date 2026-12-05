@@ -151,7 +151,9 @@ lines list them), with one entry point for the building (`build/weekly.py`):
    "state_info", else points derived from its pack (its largest place inside it, and points 75 km
    outside its box); the routing part installs the way the app installs it, the test routes of
    `build/route_checks.json` plan with lengths near their references, and five trips from the pack's
-   largest place to the next five plan (at least four of them); the pack against the state table,
+   largest place to the next five plan (at least four of them; a state whose towns are not all joined
+   by road, as Alaska and Hawaii, names the six places in `build/route_checks.json`
+   "generated_places"); the pack against the state table,
    which comes from the Census (`build/check_state.py`: the counties its search part and its house
    numbers know, its largest place found by name, the map's bounds and zooms, the search part's box,
    the routing levels and the routing build); the pack is not much smaller

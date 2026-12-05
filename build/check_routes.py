@@ -12,11 +12,15 @@ ends lie within max_end_gap_m of a road and the length is within the tolerance o
 
 --generated-from adds five trips any state has, beside its own trips: from the most important place of
 the search part SEARCH_DB to each of the next five (kind 1 = place, but no county and no ZIP area, by
-importance, then by id). One passes when Valhalla finds a route, both ends lie within max_end_gap_m of a
-road, the route with its two end gaps is at least the straight line between the two places (the route
-runs between the ends snapped to roads) and the route is at most 3 times that line; the state passes with
-at least 4 of the 5, and fails when the search part has fewer than six such places. The report (--out)
-lists them under "generated".
+importance, then by id). A state whose towns are not all joined by road names the six places instead,
+in build/route_checks.json "generated_places" (the start first): each is the most important of those
+places with exactly that name, and a name the search part does not have fails the check, its trips
+with a line naming it. One trip passes when Valhalla finds a route, both ends lie within max_end_gap_m
+of a road, the route with its two end gaps is at least the straight line between the two places (the
+route runs between the ends snapped to roads) and the route is at most 3 times that line; the state
+passes with at least 4 of the 5, and fails when the search part has fewer than six such places. The
+report (--out) lists them under "generated"; the summary's "generated" names the trips that failed
+and why ("failed").
 """
 from __future__ import annotations
 
@@ -54,6 +58,31 @@ def generated_places(db: Path) -> list[tuple[str, float, float]]:
     return [(str(n), float(lat), float(lon)) for n, lat, lon in rows]
 
 
+def generated_names(spec: dict, state: str) -> list[str] | None:
+    """The six places a state names for its generated trips (route_checks.json "generated_places", the start
+    first), or None when it names none. SystemExit when its entry is not six names."""
+    names = spec.get("generated_places", {}).get(state)
+    if names is None:
+        return None
+    if not (isinstance(names, list) and len(names) == GENERATED_TRIPS + 1
+            and all(isinstance(n, str) and n for n in names)):
+        raise SystemExit(f'route checks: "generated_places" of {state} must be a list of {GENERATED_TRIPS + 1} names')
+    return names
+
+
+def named_places(db: Path, names: list[str]) -> list[tuple[str, float | None, float | None]]:
+    """(name, lat, lon) of each name, in the order given: the search part's most important place of exactly
+    that name among those generated_places takes (no county, no ZIP area), ties settled by id; (name, None,
+    None) for a name it does not have."""
+    con = sqlite3.connect(f"{Path(db).resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        rows = [con.execute("SELECT lat, lon FROM entry WHERE kind = 1 AND IFNULL(type, '') NOT IN (?, ?) AND name = ? "
+                            "ORDER BY importance DESC, id LIMIT 1", (*GENERATED_SKIP_TYPES, n)).fetchone() for n in names]
+    finally:
+        con.close()
+    return [(n, float(r[0]), float(r[1])) if r else (n, None, None) for n, r in zip(names, rows)]
+
+
 def straight_km(a: tuple[float, float], b: tuple[float, float]) -> float:
     p1, p2 = math.radians(a[0]), math.radians(b[0])
     h = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(b[1] - a[1]) / 2) ** 2
@@ -83,9 +112,12 @@ def generated_trip_ok(routed: bool, length_km: float | None, line_km: float, end
     return True, ""
 
 
-def generated_verdict(passed: list[bool]) -> tuple[bool, str]:
+def generated_verdict(passed: list[bool], missing: list[str] = ()) -> tuple[bool, str]:
     """(the state passes, why not) from the results of its generated trips: at least GENERATED_NEED of
-    GENERATED_TRIPS; fewer trips (a search part with fewer than six places) fail."""
+    GENERATED_TRIPS; fewer trips (a search part with fewer than six places) fail, and so does a state that
+    names its places when the search part does not have one of them (missing)."""
+    if missing:
+        return False, f"not in the search part: {', '.join(missing)}"
     if len(passed) < GENERATED_TRIPS:
         return False, (f"only {len(passed)} generated trips: the search part has fewer than {GENERATED_TRIPS + 1} places"
                        " (counties and ZIP areas left out)")
@@ -103,16 +135,19 @@ def main() -> int:
     ap.add_argument("--checks", type=Path, default=REPO / CONFIG["file"])
     ap.add_argument("--write-reference", action="store_true")
     ap.add_argument("--generated-from", type=Path, metavar="SEARCH_DB",
-                    help="also plan five trips between the most important places of this search part")
+                    help="also plan five trips between the most important places of this search part "
+                         "(or the places route_checks.json names for the state)")
     a = ap.parse_args()
     spec = json.loads(a.checks.read_text(encoding="utf-8"))
     trips = spec["states"].get(a.state, [])
+    names = generated_names(spec, a.state)
     places = []
     if a.generated_from:
         try:
-            places = generated_places(a.generated_from)
+            places = named_places(a.generated_from, names) if names else generated_places(a.generated_from)
         except sqlite3.Error as e:
             sys.exit(f"{a.generated_from}: its places cannot be read ({e})")
+    missing = [n for n, lat, _ in places if lat is None]
     index = json.loads((a.pack / "routing.json").read_text(encoding="utf-8"))
     work = Path(tempfile.mkdtemp(prefix="routes-", dir=REPO / "data"))
     results, generated, ok = [], [], True
@@ -145,10 +180,17 @@ def main() -> int:
                   f"(ref {t.get('ref_km', '-')}) {t['what']}", flush=True)
         for i, (name, lat, lon) in enumerate(places[1:], 1):
             start = places[0]
+            r = {"id": f"g{i}", "from": start[0], "to": name}
+            absent = [n for n in (start[0], name) if n in missing]
+            if absent:   # a named place the search part does not have: no trip to plan
+                r.update(ok=False, why=f"not in the search part: {', '.join(absent)}")
+                generated.append(r)
+                print(f"FAIL {r['id']:6} {'-':>8} km {start[0]} -> {name}: {r['why']}", flush=True)
+                continue
             line = straight_km(start[1:], (lat, lon))
             s = R.summarize(R.route(actor, R.request([R.loc({"lat": start[1], "lon": start[2]}),
                                                       R.loc({"lat": lat, "lon": lon})])))
-            r = {"id": f"g{i}", "from": start[0], "to": name, "straight_km": round(line, 3)}
+            r["straight_km"] = round(line, 3)
             if s["ok"]:
                 r.update(length_km=s["length_km"], time_s=s["time_s"], end_gap_m=s["endpoint_gap_m"])
                 if line > 0:
@@ -168,9 +210,10 @@ def main() -> int:
         ok = True
     gen = None
     if a.generated_from:
-        gen_ok, why = generated_verdict([r["ok"] for r in generated])
+        gen_ok, why = generated_verdict([r["ok"] for r in generated], missing)
         gen = {"ok": gen_ok, "trips": len(generated), "passed": sum(r["ok"] for r in generated),
-               "need": GENERATED_NEED, **({"why": why} if why else {})}
+               "need": GENERATED_NEED, **({"why": why} if why else {}),
+               "failed": [f"{r['from']} -> {r['to']}: {r['why']}" for r in generated if not r["ok"]]}
         ok = ok and gen_ok
     summary = {"ok": bool(ok), "trips": len(trips), "passed": sum(r["ok"] for r in results),
                "graph_build": index.get("graph_build"), "tiles": inst.get("tiles_in_packs") if trips else None}

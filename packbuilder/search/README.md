@@ -86,7 +86,7 @@ The query engine, the CLI and the tests use only the Python standard library
 | `vocab`, `spell_del`, `vocab_tri` | typo correction: word list with frequencies; SymSpell-style distance-1 deletions stored as 32-bit FNV-1a hashes; FTS5 trigram index of words of 7+ letters for distance-2 fallback |
 | `entry_fts` | FTS5 over the keys (contentless, `detail=none`, `prefix='2 3'`), rowid = entry id |
 | `entry_rtree` | R*Tree of entry bounding boxes (points for POIs) |
-| `meta` | build facts: OSM timestamp, SQLite version, FTS options, rebuilt boundaries, licence line, third-party notices, state `bbox` (for the out-of-coverage flag), `addr_key` (normaliser version and hashes used for the join key) |
+| `meta` | build facts: OSM timestamp, SQLite version, FTS options, rebuilt boundaries, licence line, third-party notices, state `bbox` (for the out-of-coverage flag; the box of the state boundary, or the state table's bbox where that box runs round the world, see "Alaska and the 180th meridian"), `addr_key` (normaliser version and hashes used for the join key) |
 
 Indexes: `entry_name_key` (all keys), `entry_place_key` (partial index, places
 only, for prefix lookups by importance), `entry_brand`, `vocab_word`.
@@ -182,6 +182,23 @@ example slivers between a county's boundary and the state's) can see change:
   counts).
 
 Unit tests: `tests/test_no_county.py`.
+
+### Alaska and the 180th meridian
+
+Alaska's westernmost Aleutian islands lie beyond the 180th meridian, at
+longitudes of 172 to 180 east, so the box of its outline runs from -180 to 180,
+round the whole world, and a position anywhere would be inside it. The rule is
+the map's (`packbuilder/map/extent.py`, `extent_for`): when the box of the
+state's outline is 180 degrees wide or more, the search part takes the state
+table's `bbox` instead (`build.py`, `table_box`), which leaves those islands out
+(`packbuilder/states/README.md`). Nothing outside that box is kept: the outline
+and every county and municipality that reaches beyond the box are cut to it, so
+the places, streets, POIs, address points (and so the ZIP entries) beyond it are
+dropped as what lies outside the state always is, and so are the traffic lights
+beyond it. `meta.bbox` is that box. The build log says when the rule is used,
+what it left out by kind and which counties and municipalities it cut. Of the 51
+states only Alaska is concerned; every other state's search part is the same as
+before. Unit tests: `tests/test_table_box.py`.
 
 ### Join point for the addresses track
 
