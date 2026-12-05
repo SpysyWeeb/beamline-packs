@@ -38,6 +38,9 @@ from common import (DL, HERE, MAX_THREADS, REPORTS, SOURCES, STATE_INFO, USER_AG
 LOCK = HERE / "sources.lock.json"
 UA = USER_AGENT
 DOWNLOADS = REPORTS / "downloads.json"
+# The pauses (s) between the tries of a small download, one fewer than the tries: a quick retry for a passing
+# fault, then minutes for a server that is alive but slow (the cache in front of it gives up after about 100 s).
+WAITS = (5, 15, 30, 60, 60)
 
 
 class CensusCounts:
@@ -104,7 +107,7 @@ def zip_fault(path: Path) -> str | None:
     return None if bad is None else f"damaged zip file (member {bad!r} fails its CRC check)"
 
 
-def fetch_simple(url: str, dest: Path, retries: int = 4, counts: CensusCounts | None = None) -> None:
+def fetch_simple(url: str, dest: Path, retries: int = len(WAITS) + 1, counts: CensusCounts | None = None) -> None:
     tmp = dest.with_name(dest.name + ".part")
     start = time.time()
     last = None
@@ -134,7 +137,8 @@ def fetch_simple(url: str, dest: Path, retries: int = 4, counts: CensusCounts | 
             past_cache = past_cache or bool(fault)
             note = "; asking again past the server's cache" if fault and attempt + 1 < retries else ""
             print(f"  retry {attempt + 1} for {dest.name}: {e}{note}", flush=True)
-            time.sleep(5 * (attempt + 1))
+            if attempt + 1 < retries:
+                time.sleep(WAITS[min(attempt, len(WAITS) - 1)])
             continue
         if counts is not None:
             counts.add(url, start, attempt + 1, dest.stat().st_size)

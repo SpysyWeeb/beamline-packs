@@ -3,5 +3,5 @@
 This repository is exported from the Beamline app repository by its `tools/export_packs_repo.py`.
 **Do not edit files here: edit them in the app repository and export again.**
 
-- App repository commit: `faa28c8f261f5840dd3eef65e7383ed07199a095`
+- App repository commit: `3adc85d35acb045b91ce9daf0a29522860a949bf`
 - Files: 113 (this one included)

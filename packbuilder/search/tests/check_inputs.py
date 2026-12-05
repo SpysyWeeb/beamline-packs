@@ -10,7 +10,10 @@ Checks, each printed as PASS/FAIL (exit code 1 if any fails):
     pure category query there returns nothing but brand matches (a chain named like the
     category, as 'walmart' there), never junk name matches;
   * a position just outside the pack (--near; Cleveland for PA) still finds the pack's gas
-    stations, flagged; one inside it (--inside; Erie for PA) is not flagged;
+    stations, flagged; one inside it (--inside; Erie for PA) is not flagged. Found means that
+    fuel found by its category makes up most of the first five results, a gas station among
+    them (stations): a place named like the word ('Gas City') may come first, as every station
+    is far away there; a line that fails lists the first five results;
   * --derive takes both from the pack instead: inside = its most important place (the place
     packbuilder/comma/search_code.py asks for), near = the four mid-points of the sides of its
     meta bbox moved NEAR_KM outward (near_candidates); every candidate must be flagged, and at
@@ -75,14 +78,24 @@ def derived_points(db: str) -> tuple[tuple | None, list[tuple]]:
 
 
 def stations(r: dict) -> bool:
-    """The pack's fuel by its category among the first five results: gas stations, and a truck stop may
-    come first (it sells fuel too)."""
+    """The pack's fuel found by its category makes up most of the first five results, a gas station among
+    them (a truck stop sells fuel too). The rest may be name matches: a place of the pack whose name starts
+    with the typed word ('Gas City' for 'gas') can come first when every station is far away."""
     top = r["results"][:5]
-    return bool(top) and all(x.get("how") == "category" for x in top) and any(x["category"] == "Gas station" for x in top)
+    fuel = [x for x in top if x.get("how") == "category"]
+    return 2 * len(fuel) > len(top) and any(x["category"] == "Gas station" for x in fuel)
 
 
-def first_result(r: dict) -> str:
-    return f"{r['results'][0]['title']} {r['results'][0]['distance_km']} km" if r["results"] else "none"
+def first_station(r: dict) -> str:
+    """The first result found by its category as 'title km', for a line that passes."""
+    x = next((x for x in r["results"] if x.get("how") == "category"), None)
+    return f"{x['title']} {x['distance_km']} km" if x else "none"
+
+
+def first_five(r: dict) -> str:
+    """The first five results as 'title (how, category, km)', for a line that fails."""
+    return ", ".join(f"{x['title']} ({x.get('how')}, {x['category']}, {x['distance_km']} km)"
+                     for x in r["results"][:5]) or "no results"
 
 
 def main() -> None:
@@ -134,19 +147,21 @@ def main() -> None:
     check("'walmart' at London: brand still found, flagged", r["out_of_coverage"] is True and bool(r["results"])
           and r["results"][0]["title"].lower().startswith("walmart"), r["results"][0]["title"] if r["results"] else "")
     if args.derive:
-        found = []
+        found, seen = [], []
         for side, lat, lon in near_all:
             r = eng.search("gas", lat, lon)
             check(f"'gas' {NEAR_KM:g} km outside the {side} side ({lat:.4f},{lon:.4f}): flagged",
                   r["out_of_coverage"] is True, f"out_of_coverage={r['out_of_coverage']}")
             if r["out_of_coverage"] is True and stations(r):
-                found.append(f"{side}: {first_result(r)}")
+                found.append(f"{side}: {first_station(r)}")
+            seen.append(f"{side}: {first_five(r)}")
         check(f"'gas' just outside, {len(near_all)} candidates: the pack's stations at one at least", bool(found),
-              "; ".join(found) or "none")
+              "; ".join(found or seen))
     else:
         r = eng.search("gas", *near_all[0][1:])
-        check(f"'gas' just outside ({args.near}): the pack's stations, flagged", r["out_of_coverage"] is True
-              and stations(r), first_result(r))
+        ok = r["out_of_coverage"] is True and stations(r)
+        check(f"'gas' just outside ({args.near}): the pack's stations, flagged", ok,
+              first_station(r) if ok else f"out_of_coverage={r['out_of_coverage']}; {first_five(r)}")
     r = eng.search("gas", *inside)
     check(f"'gas' inside ({args.inside}): not flagged", r["out_of_coverage"] is False and bool(r["results"]))
 
