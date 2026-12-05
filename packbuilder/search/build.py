@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import functools
 import hashlib
 import json
 import math
@@ -287,62 +288,63 @@ def parse_population(v) -> int:
         return 0
 
 
-# A boundary relation with member ways missing from the extract (ways that lie wholly beyond the line
-# the state's extract is cut along) is rebuilt by joining the open chains of its other ways with
-# straight lines (close_gaps): when only a few ways are missing (at most 3, or 5 % of its ways), with
-# lines of up to 0.15 degree; when more are missing, only if no line is longer than SHORT_GAP_M, so the
-# rebuilt outline leaves the true one only along those short lines. The case it was measured on:
-# Richmond County, Georgia, whose 4 missing ways (of 32) are short pieces of the Savannah River and the
-# Dead River on the South Carolina line, closed by lines of 0.74 and 0.91 km; Georgia's own boundary
-# relation had the same 4 ways missing and was rebuilt with the same two lines. Each such rebuild is
-# in the build log and meta.boundaries_rebuilt with the length of every line. A rebuilt boundary of a
-# neighbouring state stays out of the pack as any other does: geo.admin_areas keeps only the
-# boundaries whose representative point lies in the state.
-SHORT_GAP_M = 2000.0
+# A boundary relation with member ways missing from the extract is rebuilt by joining the open chains of
+# its other ways with straight lines (close_gaps). A missing way lies wholly outside the outline the
+# state's extract was cut along (the Geofabrik .poly; both ends of a gap are nodes of missing ways), so
+# a straight line that closes a gap and has no part inside that outline moves the boundary only where
+# the extract holds nothing: such a line may have any length. A line through the inside of the outline
+# is allowed only as before: when at most 3 ways (or 5 % of them) are missing and it is no longer than
+# 0.15 degree (GAP_DEG). The cases it was measured on: Richmond County, Georgia, whose missing pieces of
+# the Savannah River close with lines of 0.74 and 0.91 km, and the coastal planning regions of
+# Connecticut, whose missing ways run along the state line in Long Island Sound and close with lines of
+# 17 to 41 km: every one of those lines lies wholly outside its state's outline. A gap is closed to the
+# nearest end of another chain that an allowed line reaches (the nearest end alone can be the wrong one:
+# Connecticut's own relation would close its offshore gap across the state). Each rebuild that needs a
+# line beyond the old limit is in the build log and meta.boundaries_rebuilt with every line's length. A
+# rebuilt boundary of a neighbouring state stays out of the pack as any other does: geo.admin_areas
+# keeps only the boundaries whose representative point lies in the state.
+GAP_DEG = 0.15
 
 
-def close_gaps(lines, max_gap_deg: float = 0.15, max_gap_m: float | None = None):
-    """Join open boundary chains end to start (nearest endpoint first) and close the ring. Returns
-    (polygon, the length in metres of each straight line added); the polygon is None when a gap is
-    wider than max_gap_deg or, when given, max_gap_m."""
+def gap_deg(a, b) -> float:
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+
+
+def close_gaps(lines, allowed):
+    """Join open boundary chains end to start and close the ring: from the ring's end, a straight line
+    to the nearest end of another chain for which allowed(ring end, chain end) is true (none where the
+    ends meet), and last a line from the ring's end to its start. Returns (polygon, the lines added as
+    point pairs); the polygon is None when a gap has no line allowed."""
     import shapely
-    import geo
-    bridges = []
-
-    def bridge(a, b) -> bool:
-        """The straight line from a to b closes a gap (no gap when a is b); False when it is too long."""
-        if ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5 > max_gap_deg:
-            return False
-        m = geo.haversine1(a[1], a[0], b[1], b[0])
-        if max_gap_m is not None and m > max_gap_m:
-            return False
-        if m > 0:
-            bridges.append(m)
-        return True
-
     merged = shapely.line_merge(shapely.union_all(lines))
     chains = [list(g.coords) for g in shapely.get_parts(merged) if not g.is_empty]
+    added = []
     if not chains:
-        return None, bridges
+        return None, added
     ring = chains.pop(0)
     while chains:
-        ex_, ey = ring[-1]
-        best, bd, rev = None, None, False
-        for i, c in enumerate(chains):
-            for r_, pt in ((False, c[0]), (True, c[-1])):
-                d = (pt[0] - ex_) ** 2 + (pt[1] - ey) ** 2
-                if bd is None or d < bd:
-                    best, bd, rev = i, d, r_
-        c = chains.pop(best)
-        c = list(reversed(c)) if rev else c
-        if not bridge(ring[-1], c[0]):
-            return None, bridges
+        x, y = ring[-1]
+        ends = sorted(((pt[0] - x) ** 2 + (pt[1] - y) ** 2, i, rev)
+                      for i, c in enumerate(chains) for rev, pt in ((False, c[0]), (True, c[-1])))
+        for _, i, rev in ends:
+            c = chains[i][::-1] if rev else chains[i]
+            if c[0] == ring[-1] or allowed(ring[-1], c[0]):
+                break
+        else:
+            return None, added
+        chains.pop(i)
+        if c[0] != ring[-1]:
+            added.append((ring[-1], c[0]))
         ring += c
-    if len(ring) < 4 or not bridge(ring[-1], ring[0]):
-        return None, bridges
+    if len(ring) < 4:
+        return None, added
+    if ring[0] != ring[-1]:
+        if not allowed(ring[-1], ring[0]):
+            return None, added
+        added.append((ring[-1], ring[0]))
     poly = shapely.make_valid(shapely.Polygon(ring + [ring[0]]))
     poly = shapely.union_all([g for g in shapely.get_parts(poly) if g.geom_type in ("Polygon", "MultiPolygon")])
-    return (None if poly.is_empty else poly), bridges
+    return (None if poly.is_empty else poly), added
 
 
 ROUTE_KEY_RE = re.compile(r"^(us|pa) (\d+[a-z]?)$")
@@ -404,6 +406,12 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     assembled = {b["id"] for b in B if b["t"] == "r"}
     member_ways = ex.get("admin_member_ways", {})
     rebuilt, unrebuilt = [], []
+
+    @functools.cache
+    def cut_outline():
+        """The outline the state's extract was cut along, read when first needed."""
+        return geo.read_poly(path(cfg["poly"]))
+
     for arel in ex.get("admin_relations", []):
         if arel["id"] in assembled or not arel["tags"].get("name"):
             continue
@@ -411,16 +419,22 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         missing = [w for w in ids if w not in member_ways]
         if ids and missing:
             # member ways lie outside the extract: join the open chains with straight lines
-            # (approximate; marked as such), short ones only when more than a few ways are missing
+            # (approximate; marked as such), the rule above close_gaps
             few = len(missing) <= max(3, 0.05 * len(ids))
+
+            def allowed(a, b):
+                return (few and gap_deg(a, b) <= GAP_DEG) or geo.outside(cut_outline(), a, b)
             present = shapely.from_wkb([member_ways[w] for w in ids if w in member_ways])
-            poly, bridges = close_gaps(present, max_gap_m=None if few else SHORT_GAP_M)
+            poly, added = close_gaps(present, allowed)
             if poly is not None:
                 B.append({"t": "r", "id": arel["id"], "tags": arel["tags"], "wkb": None, "rebuilt": True})
                 bgeoms.append(poly)
-                how = "gaps closed" if few else (
-                    "gaps closed by straight lines of " + ", ".join(f"{m / 1000:.2f}" for m in bridges)
-                    + f" km (at most {SHORT_GAP_M / 1000:g} km each)")
+                how = "gaps closed"
+                if not (few and all(gap_deg(a, b) <= GAP_DEG for a, b in added)):
+                    how += " by straight lines of " + ", ".join(
+                        f"{geo.haversine1(a[1], a[0], b[1], b[0]) / 1000:.2f} km"
+                        + (" outside the extract's outline" if geo.outside(cut_outline(), a, b) else "")
+                        for a, b in added)
                 rebuilt.append(f"r{arel['id']} {arel['tags'].get('name')} (level {arel['tags'].get('admin_level')}, "
                                f"approximate: {len(missing)}/{len(ids)} member ways missing, {how})")
                 continue
@@ -444,7 +458,7 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     lap(f"boundaries rebuilt from member ways: {len(rebuilt)}; not rebuildable: {len(unrebuilt)}")
     for x in rebuilt:   # every one: an approximate rebuild names the straight lines it added
         print("    rebuilt", x)
-    for x in unrebuilt[:20]:
+    for x in unrebuilt:
         print("    not rebuilt", x)
     state_poly = None
     for b, g in zip(B, bgeoms):
@@ -453,7 +467,7 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
             state_poly = g if state_poly is None else state_poly.union(g)
     state_src = "osm admin_level=4 boundary"
     if state_poly is None:
-        state_poly = geo.read_poly(path(cfg["poly"]))
+        state_poly = cut_outline()
         state_src = "Geofabrik .poly (state boundary relation not assembled)"
     shapely.prepare(state_poly)
 

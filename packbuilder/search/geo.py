@@ -85,6 +85,13 @@ def admin_areas(boundaries, geoms, state_poly) -> tuple[list[int], list[int]]:
     return county_idx, muni_idx
 
 
+def outside(poly, a, b) -> bool:
+    """True when no part of the straight line from point a to point b (lon, lat) lies inside poly; the
+    line may touch or run along poly's outline."""
+    line = shapely.LineString([a, b])
+    return not shapely.intersects(line, poly) or shapely.touches(line, poly)
+
+
 def only_in_state(xs, ys, m, c, state_poly) -> np.ndarray:
     """True for each point that lies in no municipality (m < 0) and no county (c < 0) but inside the
     state's outline: such a point is kept with no municipality and no county. Only those points are
