@@ -23,7 +23,9 @@ Checks, each passed, failed or skipped, with its reason and numbers:
   addresses_counties   every county of the table has at least one house number (a point or a range)
   map_bounds           the manifest's bounds (four numbers) lie inside the table's bbox, no side more than
                        0.011 degrees in
-  map_zooms            the map part's zooms are Pennsylvania's (MAP_ZOOMS)
+  map_zooms            the map part's max_zoom, lanes_minzoom and top_zoom are Pennsylvania's (MAP_ZOOMS); its
+                       min_zoom is a whole number from 0 to 8, the zoom from which the app draws a state's own
+                       tiles (STATE_MIN_ZOOM)
   routing_levels       the routing index has tiles at the levels 0, 1 and 2
   routing_graph_build  parts.routing.graph_build equals the routing report's, both non-empty
   search_bbox          the search part's meta bbox is a box, no side more than 2 degrees beyond the table's
@@ -49,11 +51,17 @@ SEARCH_BOX_MARGIN = 2.0         # degrees the search part's meta bbox may reach 
 SEARCH_BOX_INSIDE = 0.5
 PLACE_WITHIN_KM, PLACE_TOP, PLACE_LIMIT = 2.0, 3, 8   # the comma probe: within 2 km, among the first 3 of 8
 ROUTING_LEVELS = (0, 1, 2)
-# Pennsylvania's map part as published (manifest parts.map): min_zoom 0 is build_pack.py's --minzoom default;
-# max_zoom 14 is packbuilder/map/build_config.json variants.z14, its recommended_variant, which the weekly build
-# uses; lanes_minzoom 14 is build_config.json lanes.minzoom; top_zoom 14 is the z14 variant's clamp (what the
-# stock schema keeps for z15 is put into max_zoom). packbuilder/pack/assemble.py copies them into the manifest.
-MAP_ZOOMS = {"min_zoom": 0, "max_zoom": 14, "lanes_minzoom": 14, "top_zoom": 14}
+# Pennsylvania's map part as published (manifest parts.map): max_zoom 14 is packbuilder/map/build_config.json
+# variants.z14, its recommended_variant, which the weekly build uses; lanes_minzoom 14 is build_config.json
+# lanes.minzoom; top_zoom 14 is the z14 variant's clamp (what the stock schema keeps for z15 is put into max_zoom).
+# packbuilder/pack/assemble.py copies them into the manifest. Every state's map part must have these.
+MAP_ZOOMS = {"max_zoom": 14, "lanes_minzoom": 14, "top_zoom": 14}
+# The manifest's min_zoom is read from the finished map file, where it is the lowest zoom at which the file has a
+# tile. The map is built from zoom 0 (build_pack.py's --minzoom default), but a state smaller than about a pixel at
+# a zoom has no tile at that zoom, so a small state's map may start above 0. The app draws a state's own tiles only
+# from state_min_zoom on (the app's assets/rules/map-compose.json; below it the whole-US overview map is drawn), so
+# a pack's map must start no higher than that: min_zoom is a whole number from 0 to STATE_MIN_ZOOM.
+STATE_MIN_ZOOM = 8
 SIDES = ("west", "south", "east", "north")
 
 
@@ -89,6 +97,15 @@ def bounds_inside(bounds, bbox: list[float], tol: float = BOUNDS_TOLERANCE) -> t
     inward = [round(d, 9) for d in (bounds[0] - bbox[0], bounds[1] - bbox[1], bbox[2] - bounds[2], bbox[3] - bounds[3])]
     ok = all(0 <= d <= tol for d in inward)        # rounded: float noise must not move a side across a limit
     return ok, {"bounds": bounds, "bbox": bbox, "inward": dict(zip(SIDES, (round(d, 6) for d in inward)))}
+
+
+def map_zooms(got: dict) -> tuple[bool, dict]:
+    """got: the map part's min_zoom, max_zoom, lanes_minzoom and top_zoom. min_zoom a whole number (not a
+    boolean) from 0 to STATE_MIN_ZOOM, the others those of MAP_ZOOMS."""
+    low = got.get("min_zoom")
+    ok = (isinstance(low, int) and not isinstance(low, bool) and 0 <= low <= STATE_MIN_ZOOM
+          and all(got.get(k) == v for k, v in MAP_ZOOMS.items()))
+    return ok, {"pack": got, "expected": {"min_zoom": f"0 to {STATE_MIN_ZOOM}", **MAP_ZOOMS}}
 
 
 def search_box(meta_bbox: list[float], bbox: list[float], margin: float = SEARCH_BOX_MARGIN,
@@ -254,9 +271,8 @@ def main(argv=None) -> int:
     def zooms():
         m = parts["map"]
         ext = m.get("schema_extensions") or {}
-        got = {"min_zoom": m.get("min_zoom"), "max_zoom": m.get("max_zoom"),
-               "lanes_minzoom": ext.get("lanes_minzoom"), "top_zoom": ext.get("top_zoom")}
-        return got == MAP_ZOOMS, {"pack": got, "expected": MAP_ZOOMS}
+        return map_zooms({"min_zoom": m.get("min_zoom"), "max_zoom": m.get("max_zoom"),
+                          "lanes_minzoom": ext.get("lanes_minzoom"), "top_zoom": ext.get("top_zoom")})
 
     def levels():
         if not index_path.is_file():
