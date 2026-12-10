@@ -4,10 +4,13 @@ search index (packbuilder/search/build.py) and the house numbers (packbuilder/ad
 
 Standard library only. Run from the repository root:
 
-    python packbuilder/pack/assemble.py pa               # the round-3 inputs of STATES below
-    python packbuilder/pack/assemble.py oh --out data/r3-packs
     python packbuilder/pack/assemble.py pa --map M.pmtiles --routing DIR --search S.sqlite \\
-        --addresses A.sqlite --out DIR [--no-addresses] [--no-archive] [--no-folder] [--created-utc T]
+        --addresses A.sqlite [--out DIR] [--no-archive] [--no-folder] [--created-utc T]
+    python packbuilder/pack/assemble.py pa --map M.pmtiles --routing DIR --search S.sqlite --no-addresses
+
+The state is any key of the state table (packbuilder/states/states.json), which gives the pack's name
+and postal code. The part files are always named on the command line (relative to the repository root
+or absolute); --addresses may be left out only with --no-addresses.
 
 Writes into --out (default data/r3-packs):
   us-<state>/                     the pack folder: manifest.json and the part files (copies)
@@ -37,27 +40,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+STATES_TABLE = REPO / "packbuilder" / "states" / "states.json"
 OSM_CREDIT = "© OpenStreetMap contributors"
 MANIFEST_VERSION = 3
 
-# Round-3 inputs (one OSM snapshot, 2026-11-14; graph build 261114-pa-oh), relative to the repo root.
-STATES = {
-    "pa": {"name": "Pennsylvania", "usps": "PA",
-           "map": "data/map/packs-v2/pa-261114-z14.pmtiles",
-           "routing": "data/routing/packs/pa",
-           "search": "data/r3-packs/pa-search.sqlite",
-           "addresses": "data/r3-p/addresses-pa/pa-addresses-slim.sqlite"},
-    "oh": {"name": "Ohio", "usps": "OH",
-           "map": "data/map/packs-v2/oh-261114-z14.pmtiles",
-           "routing": "data/routing/packs/oh",
-           "search": "data/r3-packs/oh-search.sqlite",
-           "addresses": "data/r3-p/addresses-oh/oh-addresses-slim.sqlite"},
-    "ca": {"name": "California", "usps": "CA",
-           "map": "data/map/packs-v2/ca-261114-z14.pmtiles",
-           "routing": "data/routing/packs/ca",
-           "search": "data/r3-packs/ca-search.sqlite",
-           "addresses": "data/r3-p/addresses-ca/ca-addresses-slim.sqlite"},
-}
+
+def states() -> dict:
+    """The state table's entries keyed by the postal code in lower case: the 50 states and DC."""
+    return json.loads(STATES_TABLE.read_text(encoding="utf-8"))["states"]
+
 
 # Part file names in the pack (docs/architecture.md 2.11).
 FILES = {"map": "map.pmtiles", "routing": "routing.tar", "routing_index": "routing.json",
@@ -182,7 +173,7 @@ def addresses_part(path: Path, usps: str) -> tuple[dict, str]:
 
 def assemble(state: str, src: dict, out: Path, with_addresses: bool, archive: bool, folder: bool,
              created: datetime) -> dict:
-    cfg = STATES[state]
+    cfg = states()[state]
     usps = cfg["usps"]
     pack_id = f"us-{state}"
     t0 = time.time()
@@ -273,17 +264,21 @@ def assemble(state: str, src: dict, out: Path, with_addresses: bool, archive: bo
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("state", choices=sorted(STATES))
-    for k in ("map", "routing", "search", "addresses"):
-        ap.add_argument(f"--{k}", help=f"default: the round-3 input of STATES")
+    ap.add_argument("state", choices=sorted(states()))
+    ap.add_argument("--map", required=True, help="the map's .pmtiles (its .map.json next to it)")
+    ap.add_argument("--routing", required=True, help="the routing pack folder (tar + manifest.json)")
+    ap.add_argument("--search", required=True, help="the search index (.sqlite)")
+    ap.add_argument("--addresses", help="the slim address file (.sqlite); needed unless --no-addresses")
     ap.add_argument("--out", default="data/r3-packs")
     ap.add_argument("--no-addresses", action="store_true", help="a pack without house numbers")
     ap.add_argument("--no-archive", action="store_true")
     ap.add_argument("--no-folder", action="store_true")
     ap.add_argument("--created-utc", help="the build time (default now), e.g. 2026-11-16T09:00:00Z")
     a = ap.parse_args(argv)
-    src = {k: str(REPO / (getattr(a, k) or STATES[a.state][k])) if not Path(getattr(a, k) or "").is_absolute()
-           else getattr(a, k) for k in ("map", "routing", "search", "addresses")}
+    if not (a.addresses or a.no_addresses):
+        ap.error("--addresses is needed (or --no-addresses for a pack without house numbers)")
+    src = {k: getattr(a, k) if Path(getattr(a, k)).is_absolute() else str(REPO / getattr(a, k))
+           for k in ("map", "routing", "search", "addresses") if getattr(a, k)}
     created = (datetime.strptime(a.created_utc, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
                if a.created_utc else datetime.now(timezone.utc).replace(second=0, microsecond=0))
     out = Path(a.out) if Path(a.out).is_absolute() else REPO / a.out

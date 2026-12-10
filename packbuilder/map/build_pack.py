@@ -4,8 +4,25 @@ Usage (from the repo root):
     .venv/map/Scripts/python packbuilder/map/build_pack.py pa                    # recommended variant (build_config.json)
     .venv/map/Scripts/python packbuilder/map/build_pack.py pa --variant z15      # any variant in build_config.json
     .venv/map/Scripts/python packbuilder/map/build_pack.py oh
-    options: --force (rebuild even if the output exists), --bounds W,S,E,N --tag NAME (sample area),
-             --minzoom N, --wait-minutes N (wait for an OSM extract that is still downloading)
+    options: --force (rebuild even if the output exists), --bounds=W,S,E,N --tag NAME (sample area),
+             --minzoom N, --wait-minutes N (wait for an OSM extract that is still downloading),
+             --extent=W,S,E,N (Planetiler's tile extent instead of the one worked out below)
+             (write --bounds= and --extent= with "=": a box that starts with a minus sign is
+             otherwise taken for an option by Python 3.12's argparse)
+
+The state is any key of the state table (packbuilder/states/states.json); its extract is
+data/osm/<slug>-<snapshot>.osm.pbf and its outline data/osm/<slug>.poly (extent.py).
+
+Tile extent: Planetiler makes tiles for the box in the extract's header unless it is given
+--bounds. build_pack.py compares the box of the extract's .poly, which lies inside that
+header box, with the box of the Census outline (extent.py, extent_for). When the .poly box
+holds the outline's box, so does the header box: nothing is added and the command is the
+same as before. When the outline reaches past the .poly box, Planetiler gets the union of
+the two boxes (Illinois's outline reaches past both boxes into Lake Michigan; Minnesota's
+only past the .poly box, where the extent is not strictly needed and loses nothing). When
+the .poly box is 180 degrees wide or more (Alaska), it gets the outline's box. Every extent
+holds the outline's box. It is recorded as "extent" in the build record; the pack's header
+bounds and centre still come from the outline (stage 2).
 
 Two stages:
   1. Planetiler writes data/map/work/raw-v2/<name>.pmtiles (+ .build.json with its
@@ -43,7 +60,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_profile import jar_path  # noqa: E402
 from census_clip import write_geojson  # noqa: E402
-from finish_pack import finish  # noqa: E402
+from extent import extent_for, poly_box, state_files, states  # noqa: E402
+from finish_pack import finish, polygon_bbox  # noqa: E402
 from measure import run_measured  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
@@ -56,14 +74,12 @@ SOURCES = WORK / "data" / "sources"
 OUT_DIR = REPO / CONFIG["output_dir"]
 RAW_DIR = REPO / CONFIG["raw_dir"]
 # The weekly build (the packs repository) overrides from the environment: BEAMLINE_SNAPSHOT (YYMMDD of
-# the extracts: the pack names and the state's data/osm/<name>-<snapshot>.osm.pbf), BEAMLINE_THREADS
+# the extracts: the pack names and the state's data/osm/<slug>-<snapshot>.osm.pbf), BEAMLINE_THREADS
 # and BEAMLINE_JAVA_HEAP (e.g. 3g). Unset, build_config.json's values hold.
 _SNAP = os.environ.get("BEAMLINE_SNAPSHOT")
 if _SNAP:
     if not (len(_SNAP) == 6 and _SNAP.isdigit()):
         raise SystemExit(f"BEAMLINE_SNAPSHOT={_SNAP!r}: expected YYMMDD")
-    for _st in CONFIG["states"].values():
-        _st["osm"] = _st["osm"].replace(f"-{CONFIG['snapshot']}.", f"-{_SNAP}.")
     CONFIG["snapshot"] = _SNAP
 if os.environ.get("BEAMLINE_THREADS"):
     CONFIG["build"]["threads"] = int(os.environ["BEAMLINE_THREADS"])
@@ -169,13 +185,30 @@ def beamline_args(variant: dict) -> list:
     return args
 
 
+def box_arg(text: str) -> list:
+    """'W,S,E,N' as four numbers with -180 <= W < E <= 180 and -90 <= S < N <= 90 (NaN and the
+    infinities fail these comparisons, so they are refused too)."""
+    try:
+        box = [float(v) for v in text.split(",")]
+    except ValueError:
+        box = []
+    if not (len(box) == 4 and -180 <= box[0] < box[2] <= 180 and -90 <= box[1] < box[3] <= 90):
+        raise argparse.ArgumentTypeError(f"{text!r}: expected W,S,E,N, four numbers with "
+                                         "-180 <= W < E <= 180 and -90 <= S < N <= 90")
+    return box
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("state", choices=sorted(CONFIG["states"]))
+    ap.add_argument("state", choices=sorted(states()))
     ap.add_argument("--variant", default=CONFIG["recommended_variant"],
                     choices=sorted(k for k in CONFIG["variants"] if not k.startswith("_")))
     ap.add_argument("--minzoom", type=int, default=0)
-    ap.add_argument("--bounds", help="W,S,E,N: build only this sample area")
+    area = ap.add_mutually_exclusive_group()
+    area.add_argument("--bounds", help="W,S,E,N: build only this sample area (the header keeps this box)")
+    area.add_argument("--extent", type=box_arg,
+                      help="W,S,E,N: Planetiler's tile extent, instead of the one worked out from the extract's "
+                           ".poly and the outline; the pack's bounds stay the outline's")
     ap.add_argument("--tag", default="", help="extra name suffix, e.g. 'erie' for a sample area")
     ap.add_argument("--force", action="store_true", help="run Planetiler and the finish step again")
     ap.add_argument("--map-json-only", action="store_true", help="only (re)write <name>.map.json of a finished pack")
@@ -183,7 +216,7 @@ def main() -> int:
                     help="wait up to N minutes for the OSM extract to finish downloading (default: fail at once)")
     a = ap.parse_args()
 
-    st = CONFIG["states"][a.state]
+    st = state_files(a.state, CONFIG["snapshot"])
     b = CONFIG["build"]
     variant = CONFIG["variants"][a.variant]
     name = f"{a.state}-{CONFIG['snapshot']}-{a.variant}" + (f"-min{a.minzoom}" if a.minzoom else "") \
@@ -217,10 +250,19 @@ def main() -> int:
     clip_src = REPO / CONFIG["clip"]["file"]
     if not clip_src.exists():
         raise SystemExit(f"{rel(clip_src)} missing: run packbuilder/map/fetch_sources.py")
+    poly = REPO / st["poly"]
+    if not (a.bounds or a.extent or poly.exists()):
+        raise SystemExit(f"{rel(poly)} missing: the extract's .poly gives the tile extent; fetch it with the "
+                         "extract, or pass --extent=W,S,E,N")
 
     osm = REPO / st["osm"]
     osm_md5 = md5_ok(osm, a.wait_minutes)
     write_geojson(st["usps"], clip)
+    # the tile extent handed to Planetiler (None: the extract's own box, the command as before); a sample
+    # area (--bounds) is its own extent
+    extent = a.extent
+    if extent is None and not a.bounds:
+        extent = extent_for(poly_box(poly.read_text(encoding="utf-8")), polygon_bbox(clip)[0])
 
     if b["landcover"]:
         landcover = SOURCES / "daylight-landcover.gpkg"
@@ -246,7 +288,9 @@ def main() -> int:
            "--force"] + beamline_args(variant)
     if a.bounds:
         cmd.append(f"--bounds={a.bounds}")
-    print("building", name, flush=True)
+    elif extent:
+        cmd.append("--bounds=" + ",".join(str(v) for v in extent))
+    print("building", name + (f", tile extent {extent}" if extent else ""), flush=True)
     res = run_measured(cmd, MAP / "logs" / f"{name}.log", cwd=WORK)
     res["command"] = [c.replace(str(REPO) + "\\", "").replace(str(REPO) + "/", "").replace("\\", "/")
                       for c in res["command"]]
@@ -257,7 +301,8 @@ def main() -> int:
         "variant_settings": variant,
         "minzoom": a.minzoom,
         "maxzoom": variant["maxzoom"],
-        "bounds": a.bounds,
+        "bounds": a.bounds,  # a sample area: the finish step then keeps Planetiler's header bounds
+        "extent": extent,  # Planetiler's tile extent only; the header bounds still come from the outline
         "osm": {"file": st["osm"], "md5": osm_md5},
         "clip": {"file": CONFIG["clip"]["file"], "sha256": sha256_of(clip_src), "state": st["usps"]},
         "sources": {k: {kk: v[kk] for kk in ("sha256", "bytes", "last_modified", "url")}

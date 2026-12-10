@@ -1,19 +1,17 @@
 """Build-time spatial helpers: county / county-subdivision assignment and nearest-edge
 queries with shapely (BSD-3). Coordinates are degrees; distances use a local
-equirectangular projection (x = lon * cos(41 deg)), good to a few percent in PA.
+equirectangular projection (x = lon * KX, KX = cos of the state's middle latitude from the
+state table, common.py; 41 deg for PA), good to a few percent in PA.
 """
 from __future__ import annotations
-
-import math
 
 import numpy as np
 import shapefile  # pyshp
 import shapely
 from shapely.geometry import shape
 
-from common import SOURCES, dl_file
+from common import KX, SOURCES, dl_file
 
-KX = math.cos(math.radians(41.0))  # PA mid-latitude
 M_PER_DEG = 111_320.0
 
 

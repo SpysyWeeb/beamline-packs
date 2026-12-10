@@ -28,14 +28,18 @@ published here. `comma.json` names a pyvalhalla wheel (MIT) that a device fetche
 
 ## House numbers (the optional addresses part)
 
+Every state's house numbers come from OpenStreetMap and the U.S. Census Bureau. As the build is set
+up now, Pennsylvania's also come from the National Address Database and, in Lackawanna County, from
+the City of Scranton. Each pack's catalog entry names the credits of its own parts.
+
 - **U.S. Census Bureau, TIGER/Line Shapefiles 2026** (address ranges, county subdivisions) and the
-  2025 cartographic boundary counties: a work of the US government, not subject to copyright in the
-  United States. Credit: U.S. Census Bureau.
-- **USDOT National Address Database**, release 24: US public domain
-  (http://www.usa.gov/publicdomain/label/1.0/). Credit: U.S. Department of Transportation.
-- **City of Scranton GIS**, 911 address points: public domain, Open Data Commons PDDL 1.0. Credit:
-  City of Scranton GIS (appreciated by the publisher).
-- OpenStreetMap address points: ODbL, as above.
+  2025 cartographic boundary counties (every state): a work of the US government, not subject to
+  copyright in the United States. Credit: U.S. Census Bureau.
+- **USDOT National Address Database**, release 24 (Pennsylvania only, as set up now): US public
+  domain (http://www.usa.gov/publicdomain/label/1.0/). Credit: U.S. Department of Transportation.
+- **City of Scranton GIS**, 911 address points (Lackawanna County, Pennsylvania only): public domain,
+  Open Data Commons PDDL 1.0. Credit: City of Scranton GIS (appreciated by the publisher).
+- OpenStreetMap address points (every state): ODbL, as above.
 
 ## Low-zoom map context
 

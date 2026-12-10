@@ -21,7 +21,9 @@ Python 3.12, run from the repository root.
 ## In the weekly build
 
 `build/weekly.py` of the packs repository: `setup` builds Mapd into `data/comma/mapd-tool` (a failure
-is recorded in `data/comma/setup.json` and never stops the setup); `run` builds the three parts of
+is recorded in `data/comma/setup.json` and never stops the setup; in the workflow the `inputs` job
+builds it once and each state's job copies it with `setup --mapd-from`, building it itself only when
+that copy is missing or not built from the pinned source); `run` builds the three parts of
 every pack into `data/out/comma/us-<state>/` after the pack is assembled, checks them with
 `check.py --mapd` and writes `catalog/comma.json` after `catalog.json`; `publish` uploads the comma
 parts with the pack's other files to its release and `comma.json` to the `catalog` release after
@@ -35,11 +37,14 @@ counts as failed.
 The comma side never holds back the phone's packs: each of these steps runs apart, and its result is
 `data/out/run.json` "comma" (passed, with `comma.json`'s size and SHA-256, or the step that failed and
 why). After a failure the later comma steps are skipped and no `comma.json` is left in the site; the
-phone's packs and `catalog.json` are checked and published as if there were no comma side; `publish`
-leaves the published `comma.json` as it is, deletes no build it names, and ends as failed after
-publishing (`weekly.py comma-status` fails the workflow when nothing is published). `publish` takes
-the comma files only when run.json records the comma side as passed and every file `comma.json`
-names has the size and SHA-256 it gives.
+phone's packs and `catalog.json` are checked and published as if there were no comma side. In the
+workflow every state's job has a comma side of its own, and its last step, `weekly.py comma-status`,
+fails that state's job when it did not pass (after the state's site is handed on). `publish` writes
+`comma.json` per state: it takes a state's comma files only when the state's result records its
+comma side as passed and every file its entry names has the size and SHA-256 it gives; otherwise
+the state keeps its published entry, which may name an earlier build than `catalog.json` does, or
+has none. No build that `comma.json` names is deleted. A `comma.json` that fails its own check is
+left as it was, while the phone's packs are published and the run ends as failed.
 
 ## By hand
 

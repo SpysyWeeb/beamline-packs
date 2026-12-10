@@ -27,8 +27,16 @@ step) and each skipped when its output exists: `check` (MD5 of the input PBF
 against its `.md5`), `extract` (`data/search/work/pa-extract.pkl`), `index`
 (`data/search/pa-search.sqlite`). Timings and peak memory go to
 `data/search/pa-build-stats.json` (latest run per step, plus a `history` list of
-every run). Ohio is wired in (`--state oh`) but was not built in this
-experiment.
+every run).
+
+`--state` takes any key of the state table `packbuilder/states/states.json`
+(the 50 states and the District of Columbia by lower-case postal code: `pa`,
+`dc`, ...; see `packbuilder/states/README.md`). The table gives the state's name,
+postal abbreviation and ISO 3166-2 code, and its Geofabrik name `<slug>`
+(`pennsylvania`, `district-of-columbia`): the extract is
+`data/osm/<slug>-<snapshot>.osm.pbf` and its outline `data/osm/<slug>.poly`,
+where `<snapshot>` is the date of the extracts (YYMMDD) that the weekly build
+sets in `BEAMLINE_SNAPSHOT` (261114 when it is not set).
 
 The index step imports the addresses track's `street_key()`
 (`packbuilder/addresses/addrlib/normalize.py`) to fill `street.addr_key`, the
@@ -46,7 +54,7 @@ The query engine, the CLI and the tests use only the Python standard library
 |---|---|
 | `build.py` | the builder (steps above) |
 | `osm_extract.py` | reads the PBF with pyosmium: boundaries, places, roads, POIs, address points, and the outlines of named parks; `natural=*` / `waterway=*` objects only for the values a category rule names (beach, waterfall, cave entrance, peak) |
-| `geo.py` | point-in-polygon for millions of points (grid + prepared polygons), distances, `.poly` reader |
+| `geo.py` | point-in-polygon for millions of points (grid + prepared polygons), the counties and municipalities of a state and the locality of each point, distances, `.poly` reader |
 | `rules.py` | category tag rules and category words |
 | `normalize.py` | the canonical search key (shared by builder and engine) |
 | `query.py` | the query engine (`SearchEngine.search(text, lat, lon)`) |
@@ -78,7 +86,7 @@ The query engine, the CLI and the tests use only the Python standard library
 | `vocab`, `spell_del`, `vocab_tri` | typo correction: word list with frequencies; SymSpell-style distance-1 deletions stored as 32-bit FNV-1a hashes; FTS5 trigram index of words of 7+ letters for distance-2 fallback |
 | `entry_fts` | FTS5 over the keys (contentless, `detail=none`, `prefix='2 3'`), rowid = entry id |
 | `entry_rtree` | R*Tree of entry bounding boxes (points for POIs) |
-| `meta` | build facts: OSM timestamp, SQLite version, FTS options, rebuilt boundaries, licence line, third-party notices, state `bbox` (for the out-of-coverage flag), `addr_key` (normaliser version and hashes used for the join key) |
+| `meta` | build facts: OSM timestamp, SQLite version, FTS options, rebuilt boundaries, licence line, third-party notices, state `bbox` (for the out-of-coverage flag; the box of the state boundary, or the state table's bbox where that box runs round the world, see "Alaska and the 180th meridian"), `addr_key` (normaliser version and hashes used for the join key) |
 
 Indexes: `entry_name_key` (all keys), `entry_place_key` (partial index, places
 only, for prefix lookups by importance), `entry_brand`, `vocab_word`.
@@ -133,6 +141,64 @@ vertex of its longest piece). The street keeps its municipality and county, and
 gets extra context candidates (nearby populated places, postal cities and ZIPs
 seen on addresses with that street name in that municipality) instead of one
 hard-assigned city.
+
+### Features in no county and no municipality
+
+Every road vertex, place, address point and POI is given the municipality
+(OpenStreetMap `admin_level` 8, or 7 in a state with no level 8) and the county
+(level 6) whose boundary holds its point. One that lies in neither but inside the
+state's outline (the state's level-4 boundary, or the Geofabrik `.poly` when that
+boundary cannot be assembled) is kept, with no municipality and no county, and
+the state's postal abbreviation stands where their names would: a street's
+subtitle is the abbreviation alone (`DC`), and so is a place's (its type is still
+shown as the result's category); a POI's names its own `addr:city` as before, or
+else the abbreviation (`1 Street A, DC`). A
+state with no county and no municipality at all is valid: the District of
+Columbia has neither, and Alaska's unorganized area has no county. What lies
+outside the state's outline is dropped, as before. The POIs in a municipality or
+a county are taken first, in the extract's order, and the others after them, so
+a POI kept this way never replaces its twin in a county (same name, category and
+place: one is kept) and never takes an earlier brand number.
+
+The build statistic `inside_state_no_county` (in `<state>-build-stats.json`,
+under `index` -> `counts`) counts the features in no county AND no
+municipality, by kind: `places` = place nodes, which were kept before too (only
+their subtitle is new); `streets` and `pois` = the entries gained (`pois` after
+the removal of twins); `address_points` = address points, not entries (a ZIP
+entry that exists only because of them is not counted).
+
+What else a state with counties everywhere but a few such features (for
+example slivers between a county's boundary and the state's) can see change:
+
+- A ZIP entry is made from its address points, so newly kept points can move
+  its point, its box and its city; and they can bring a ZIP code that had fewer
+  than 3 located points up to 3, which makes a new ZIP entry, and the existing
+  streets and POIs with that postcode then gain a context row for it.
+- A place node in the state but in no county and no municipality was kept
+  before; it now reads the state's abbreviation where it read its type.
+- A POI kept this way that is the twin of one in a county adds the categories
+  (and the front door) only it carries to that one, as twins always do; and a
+  gained POI counts in its brand's numbers (`brand.poi_count`, the alias
+  counts).
+
+Unit tests: `tests/test_no_county.py`.
+
+### Alaska and the 180th meridian
+
+Alaska's westernmost Aleutian islands lie beyond the 180th meridian, at
+longitudes of 172 to 180 east, so the box of its outline runs from -180 to 180,
+round the whole world, and a position anywhere would be inside it. The rule is
+the map's (`packbuilder/map/extent.py`, `extent_for`): when the box of the
+state's outline is 180 degrees wide or more, the search part takes the state
+table's `bbox` instead (`build.py`, `table_box`), which leaves those islands out
+(`packbuilder/states/README.md`). Nothing outside that box is kept: the outline
+and every county and municipality that reaches beyond the box are cut to it, so
+the places, streets, POIs, address points (and so the ZIP entries) beyond it are
+dropped as what lies outside the state always is, and so are the traffic lights
+beyond it. `meta.bbox` is that box. The build log says when the rule is used,
+what it left out by kind and which counties and municipalities it cut. Of the 51
+states only Alaska is concerned; every other state's search part is the same as
+before. Unit tests: `tests/test_table_box.py`.
 
 ### Join point for the addresses track
 

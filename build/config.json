@@ -1,26 +1,35 @@
 {
-  "_comment": "Settings of the weekly build (build/weekly.py). 'states' is the one list to change: add \"oh\" to build and publish Ohio too (its routing then joins Pennsylvania's in one graph, as the app needs for two states on one phone).",
+  "_comment": "Settings of the weekly build (build/weekly.py). 'states' is the one list to change: add \"oh\" to build and publish Ohio too (its routing then joins Pennsylvania's in one graph, as the app needs for two states on one phone). Any state of the state table packbuilder/states/states.json can be named; a state's name and Geofabrik folder come from that table.",
   "states": ["pa"],
+  "_state_info_comment": "Only what a state has of its own; a state not named here gets addresses_steps_default and search_cases_default, and the search check takes its points from the pack itself (check_inputs.py --derive).",
   "state_info": {
-    "pa": {"name": "Pennsylvania", "geofabrik": "pennsylvania",
-           "addresses_steps": ["download", "nad", "extra", "osm", "tiger", "build"],
+    "pa": {"addresses_steps": ["download", "nad", "extra", "osm", "tiger", "build"],
            "_search_points_note": "check_inputs.py: a city inside the state, and one more than the search's 50 km margin outside its bounding box with the state's stations within reach (PA: Erie, Cleveland; OH: Columbus, Indianapolis; CA: Sacramento, Ensenada)", "search_points": {"inside": [42.1292, -80.0851], "near": [41.4993, -81.6944]}, "search_cases": ["cases.json", "cases_holdout.json", "cases_review.json"]},
-    "ca": {"name": "California", "geofabrik": "california",
-           "_addresses_note": "as Ohio (no NAD step); first built in the California trial (beamline docs/next-round.md item 48)",
-           "addresses_steps": ["download", "extra", "osm", "tiger", "build"], "search_points": {"inside": [38.5816, -121.4944], "near": [31.8667, -116.5964]}, "search_cases": []},
-    "oh": {"name": "Ohio", "geofabrik": "ohio",
-           "_addresses_note": "no NAD step: the hosted NAD service needs about 9 hours for Ohio (more than one job may run); OSM points and TIGER ranges only, as in round 3",
-           "addresses_steps": ["download", "extra", "osm", "tiger", "build"],
-           "search_points": {"inside": [39.9612, -82.9988], "near": [39.7684, -86.1581]}, "search_cases": []}
+    "ca": {"search_points": {"inside": [38.5816, -121.4944], "near": [31.8667, -116.5964]}},
+    "oh": {"search_points": {"inside": [39.9612, -82.9988], "near": [39.7684, -86.1581]}}
   },
+  "_addresses_steps_default_note": "no NAD step (the hosted NAD service needs about 9 hours for Ohio, more than one job may run): OpenStreetMap points and TIGER ranges. A state with an extra point source of its own (packbuilder/addresses/sources.json) names the extra step in its state_info.",
+  "addresses_steps_default": ["download", "osm", "tiger", "build"],
+  "search_cases_default": [],
   "geofabrik_base": "https://download.geofabrik.de/north-america/us",
   "extract_fallback": {
-    "_comment": "When a state's <state>-latest.osm.pbf cannot be downloaded (after the retries) or never matches its .md5, the newest dated extract <state>-YYMMDD.osm.pbf of the same Geofabrik folder that downloads and matches its own .md5 is used, if the map date in its header is at most max_age_days old. The log and run.json ('extracts') say which file was used and why.",
+    "_comment": "When a state's <state>-latest.osm.pbf cannot be downloaded (after the retries) or never matches its .md5, the newest dated extract <state>-YYMMDD.osm.pbf of the same Geofabrik folder that downloads and matches its own .md5 is used, if the map date in its header is at most max_age_days old. The log and run.json ('extracts') say which file was used and why. Only a run of one job without --extracts-from (a local build) fetches extracts itself and uses this; the workflow's fetch job hands the extracts over.",
     "max_age_days": 10
   },
   "comma": {
     "_comment": "Every comma step (Mapd's setup, the three comma files of each state, their check, comma.json) runs in a process group of its own; past step_time_limit_s the whole group is killed and the step counts as failed, so a stalled git fetch or Go module download cannot use up the job's 345 minutes and hold back the phone's packs. A whole run took 46 minutes on 2026-11-22.",
     "step_time_limit_s": 1800
+  },
+  "fetch": {
+    "_comment": "The workflow's fetch jobs: at most shard_size states a machine, and no new state started after budget_s seconds.",
+    "shard_size": 8,
+    "budget_s": 2400
+  },
+  "routing": {
+    "_comment": "The workflow's routing job (build/weekly.py routing): its packs travel in 'shards' artifacts (a state's shard is its place in the list mod shards); 'threads' for the routing build; memory_max, when set (e.g. \"13G\"), runs each routing step in a memory group with that limit (sudo systemd-run --scope).",
+    "shards": 8,
+    "threads": 4,
+    "memory_max": "13G"
   },
   "threads": 2,
   "java_heap": "3g",

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -17,25 +18,50 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 SOURCES = json.loads((HERE / "sources.json").read_text(encoding="utf-8"))
+# The state table every builder reads (packbuilder/states/README.md): the 50 states and the District of
+# Columbia, keyed by the postal code in lower case.
+STATES_TABLE = REPO / "packbuilder" / "states" / "states.json"
+
+
+def state_files(key: str, fips: str) -> dict:
+    """The files a state downloads besides its ADDRFEAT files, in download order: lock key -> entry
+    with its "url". The national county file, the state's county subdivisions (sources.json
+    "tiger_cousub_url" with the state's FIPS code) and the files named for the state in "extra_files"."""
+    files = {"county_cb": SOURCES["files"]["county_cb"],
+             f"cousub_{key}": {"url": SOURCES["tiger_cousub_url"].format(fips=fips)}}
+    for k in SOURCES["extra_files"].get(key, []):
+        files[k] = SOURCES["files"][k]
+    return files
+
+
+def state_info(key: str) -> dict:
+    """What the address builder needs of one state of the state table: name, usps, fips, osm (the
+    Geofabrik name, the table's slug), county_fips3 (the table's counties), mid_lat and files."""
+    states = json.loads(STATES_TABLE.read_text(encoding="utf-8"))["states"]
+    if key not in states:
+        raise SystemExit(f"BEAMLINE_ADDR_STATE={key}: not a key of packbuilder/states/states.json")
+    s = states[key]
+    return {"name": s["name"], "usps": s["usps"], "fips": s["fips"], "osm": s["slug"],
+            "county_fips3": s["counties"], "mid_lat": s["mid_lat"], "files": state_files(key, s["fips"])}
+
 
 # Which state and which folders (environment, so that run.py's step processes all see the same):
-#   BEAMLINE_ADDR_STATE   a key of sources.json "states" (default "pa")
+#   BEAMLINE_ADDR_STATE   a key of the state table (default "pa")
 #   BEAMLINE_ADDR_DATA    the data folder this run writes (default data/addresses)
 #   BEAMLINE_ADDR_INPUTS  a data folder only read: a download or work file that is not in the data
 #                         folder is taken from there (a rebuild reading another run's inputs)
 # Relative folders are relative to the repository root.
 STATE_KEY = os.environ.get("BEAMLINE_ADDR_STATE", "pa")
-if STATE_KEY not in SOURCES["states"]:
-    raise SystemExit(f"BEAMLINE_ADDR_STATE={STATE_KEY}: not a state of sources.json ({', '.join(SOURCES['states'])})")
-STATE_INFO = SOURCES["states"][STATE_KEY]
+STATE_INFO = state_info(STATE_KEY)
 SOURCES["state"] = {k: STATE_INFO[k] for k in ("name", "usps", "fips")}
-# BEAMLINE_SNAPSHOT (YYMMDD): the weekly build's extract date replaces sources.json's 261114 in the
-# OSM file names (data/osm/<state>-<snapshot>.osm.pbf).
-_SNAP = os.environ.get("BEAMLINE_SNAPSHOT")
-if _SNAP:
-    if not (len(_SNAP) == 6 and _SNAP.isdigit()):
-        raise SystemExit(f"BEAMLINE_SNAPSHOT={_SNAP!r}: expected YYMMDD")
-    SOURCES["osm"] = {k: v.replace("-261114.", f"-{_SNAP}.") for k, v in SOURCES["osm"].items()}
+# Distances in degrees use a local equirectangular projection, x = lon * KX (geoassign.py, step_build.py,
+# step_nad.py): KX is the cosine of the state's middle latitude (the table's mid_lat; 41 for Pennsylvania).
+KX = math.cos(math.radians(STATE_INFO["mid_lat"]))
+# BEAMLINE_SNAPSHOT (YYMMDD): the weekly build's extract date in the OSM file name
+# (data/osm/<state>-<snapshot>.osm.pbf); without it 261114, the extract of the local builds.
+SNAPSHOT = os.environ.get("BEAMLINE_SNAPSHOT") or "261114"
+if not (len(SNAPSHOT) == 6 and SNAPSHOT.isdigit()):
+    raise SystemExit(f"BEAMLINE_SNAPSHOT={SNAPSHOT!r}: expected YYMMDD")
 
 
 def _folder(env: str, default: Path | None) -> Path | None:
@@ -135,7 +161,7 @@ def md5_file(p: Path, bufsize: int = 1 << 22) -> str:
 
 
 def osm_pbf(state: str = STATE_INFO["osm"]) -> Path:
-    return OSM_DIR / SOURCES["osm"][state]
+    return OSM_DIR / f"{state}-{SNAPSHOT}.osm.pbf"
 
 
 def wait_for_osm(state: str = STATE_INFO["osm"], poll_s: int = 60, max_wait_s: int = 4 * 3600) -> Path:

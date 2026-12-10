@@ -17,6 +17,8 @@ from pathlib import Path
 
 import psutil
 
+import graph_states as G
+
 REPO = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 DATA = REPO / "data" / "routing"
@@ -27,14 +29,18 @@ OSM_IN = REPO / "data" / "osm"
 SNAPSHOT = os.environ.get("BEAMLINE_SNAPSHOT", "261114")
 if not (len(SNAPSHOT) == 6 and SNAPSHOT.isdigit()):
     raise SystemExit(f"BEAMLINE_SNAPSHOT={SNAPSHOT!r}: expected YYMMDD")
-ALL_STATES = {"pa": "pennsylvania", "oh": "ohio", "ca": "california"}
-# The states of the one graph (BEAMLINE_ROUTING_STATES, comma-separated; default PA and OH together).
-# Packs cut from one graph share its graph build id; a phone mixes no two graph builds.
-_STATES_ENV = [s.strip() for s in os.environ.get("BEAMLINE_ROUTING_STATES", "pa,oh").split(",") if s.strip()]
-if not _STATES_ENV or any(s not in ALL_STATES for s in _STATES_ENV):
-    raise SystemExit(f"BEAMLINE_ROUTING_STATES: states of {sorted(ALL_STATES)}, comma-separated")
-STATES = {s: ALL_STATES[s] for s in _STATES_ENV}
-GRAPH_NAME = "-".join(STATES)  # "pa-oh" (round 3), "pa" for Pennsylvania alone
+# The state table (packbuilder/states/states.json).
+TABLE = G.state_table()
+# The states of the one graph (BEAMLINE_ROUTING_STATES, keys of the table, comma-separated; default PA and
+# OH together) as {key: Geofabrik slug, the extract's name}, in the order given. Packs cut from one graph
+# share its graph build id; a phone mixes no two graph builds.
+STATES = G.routing_states(os.environ.get("BEAMLINE_ROUTING_STATES", "pa,oh"), TABLE)
+GRAPH_NAME = G.graph_name(STATES)  # "pa" for Pennsylvania alone, "pa-oh", "pa-oh-ca"; "us51" for all 51
+# The extracts' map time (their header's osmosis_replication_timestamp, e.g. 2026-11-29T21:20:59Z). When
+# it is set the boundaries step reads no extract; else it reads the value from the first state's extract.
+MAP_TIME = os.environ.get("BEAMLINE_ROUTING_MAP_TIME", "")
+if MAP_TIME and not G.is_map_time(MAP_TIME):
+    raise SystemExit(f"BEAMLINE_ROUTING_MAP_TIME={MAP_TIME!r}: expected YYYY-MM-DDTHH:MM:SSZ")
 
 # Other heavy jobs share this machine: cap threads (override with BEAMLINE_THREADS).
 THREADS = int(os.environ.get("BEAMLINE_THREADS", "4"))

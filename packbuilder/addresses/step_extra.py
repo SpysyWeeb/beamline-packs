@@ -7,6 +7,9 @@ Lackawanna County), dedicated to the public domain (PDDL). Only address fields a
 requested (house number, street parts, unit, municipality, ZIP, position); the layer
 also carries owner names and phone fields, which are never fetched.
 Output: data/addresses/work/extra_pa.sqlite  table extra(source, src_id, hn, street, unit, city, zip, lon, lat)
+
+A state with no source of its own (every state but Pennsylvania today) skips the step: it prints one
+line and writes nothing; the build step reads the extra points only when the file exists.
 """
 from __future__ import annotations
 
@@ -42,7 +45,16 @@ def clean(v):
     return v or None
 
 
+def sources_for(state: str) -> list[dict]:
+    """The state's entries of sources.json "extra_point_sources" (by their "state", default pa)."""
+    return [s for s in SOURCES["extra_point_sources"] if s.get("state", "pa") == state]
+
+
 def main():
+    sources = sources_for(STATE_KEY)
+    if not sources:
+        print(f"[extra] skipped: sources.json has no extra point source for {STATE_KEY}", flush=True)
+        return
     with Step("extra") as st:
         db = WORK / f"extra_{STATE_KEY}.sqlite"
         if db.exists():
@@ -51,7 +63,7 @@ def main():
         con.execute("CREATE TABLE extra (source TEXT, src_id TEXT, hn TEXT, street TEXT, unit TEXT, city TEXT, "
                     "zip TEXT, lon REAL, lat REAL, municipality TEXT)")
         info = {}
-        for src in [s for s in SOURCES["extra_point_sources"] if s.get("state", "pa") == STATE_KEY]:
+        for src in sources:
             f = src["fields"]
             ids = sorted(call(src["service"], {"where": "1=1", "returnIdsOnly": "true"})["objectIds"])
             raw = DL / f"extra_{src['tag']}.jsonl"

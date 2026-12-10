@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 import shapely
 
-from common import OUT_DB, SOURCES, STATE_INFO, STATE_KEY, Step, file_mb, rel, work_file
+from common import OUT_DB, SOURCES, STATE_INFO, STATE_KEY, Step, file_mb, osm_pbf, rel, work_file
 import key_fingerprint
 from addrlib.geo import decode_line, encode_line
 from addrlib.normalize import (house_number, is_placeholder_housenumber, place_key, source_city,
@@ -582,7 +582,7 @@ def main():
         meta = {
             "schema_version": "1",
             "state": SOURCES["state"]["usps"],
-            "osm_extract": SOURCES["osm"][STATE_INFO["osm"]],
+            "osm_extract": osm_pbf().name,
             "tiger": f"TIGER/Line {SOURCES['tiger_vintage']} ADDRFEAT",
             "nad": "USDOT National Address Database release 24 (2026-09-30)" if use_nad else "not used",
             "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

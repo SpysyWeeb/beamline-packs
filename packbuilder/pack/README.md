@@ -4,12 +4,17 @@
 pack (`docs/pack-format.md`): a pack folder and an archive, both in `data/r3-packs/` by default.
 
 ```
-python packbuilder/pack/assemble.py pa            # the round-3 inputs (STATES in the script)
-python packbuilder/pack/assemble.py oh
-python packbuilder/pack/assemble.py pa --no-addresses --out data/r3-p/x   # a pack without house numbers
+python packbuilder/pack/assemble.py pa --map data/map/packs-v2/pa-261114-z14.pmtiles --routing data/routing/packs/pa \
+    --search data/r3-packs/pa-search.sqlite --addresses data/r3-p/addresses-pa/pa-addresses-slim.sqlite
+python packbuilder/pack/assemble.py pa --map ... --routing ... --search ... --no-addresses --out data/r3-p/x   # without house numbers
 python android/scripts/read_pack.py data/r3-packs/us-pa-2026-11-14.tar --verify
 python -m unittest discover packbuilder/pack/tests
 ```
+
+The state is any key of the state table, `packbuilder/states/states.json` (the 50 states and DC); the
+pack's `name` and `state` come from it. The part files are always named on the command line, relative
+to the repository root or absolute (the weekly build names the files of its own run); `--addresses` may
+be left out only with `--no-addresses`. The files of round 3 were:
 
 | Part | Input (round 3) | Made by |
 |---|---|---|

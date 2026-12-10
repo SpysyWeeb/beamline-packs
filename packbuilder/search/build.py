@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import functools
 import hashlib
 import json
 import math
@@ -37,21 +38,53 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 
-STATES = {
-    "pa": {"pbf": "data/osm/pennsylvania-261114.osm.pbf", "poly": "data/osm/pennsylvania.poly",
-           "name": "Pennsylvania", "abbr": "PA", "iso": "US-PA"},
-    "oh": {"pbf": "data/osm/ohio-261114.osm.pbf", "poly": "data/osm/ohio.poly",
-           "name": "Ohio", "abbr": "OH", "iso": "US-OH"},
-    "ca": {"pbf": "data/osm/california-261114.osm.pbf", "poly": "data/osm/california.poly",
-           "name": "California", "abbr": "CA", "iso": "US-CA"},
-}
+# the 50 states and the District of Columbia (packbuilder/states/README.md)
+STATES_TABLE = os.path.join(REPO, "packbuilder", "states", "states.json")
+# the date of the extracts when BEAMLINE_SNAPSHOT is not set (the extracts of the first local builds)
+DEFAULT_SNAPSHOT = "261114"
+
+
+def load_states(snapshot: str = DEFAULT_SNAPSHOT, table: str = STATES_TABLE) -> dict:
+    """Per key of the state table (lower-case postal code): the Geofabrik extract
+    data/osm/<slug>-<snapshot>.osm.pbf, its outline data/osm/<slug>.poly, the name, the postal
+    abbreviation (abbr) and the ISO 3166-2 code (iso). A table that cannot be read, or has no state,
+    ends the build with one line naming the file."""
+    try:
+        with open(table, encoding="utf-8") as f:
+            rows = json.load(f)["states"]
+        states = {key: {"pbf": f"data/osm/{r['slug']}-{snapshot}.osm.pbf", "poly": f"data/osm/{r['slug']}.poly",
+                        "name": r["name"], "abbr": r["usps"], "iso": r["iso"]} for key, r in rows.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        why = exc.strerror if isinstance(exc, OSError) else f"{type(exc).__name__}: {exc}"
+        sys.exit(f"state table {table}: cannot be read ({why})")
+    if not states:
+        sys.exit(f"state table {table}: no states in it")
+    return states
+
+
+def table_box(state: str, outline_bounds, table: str = STATES_TABLE) -> list | None:
+    """The box the search part covers when it is not the state outline's own: the state table's bbox
+    [west, south, east, north] when the outline's box (outline_bounds: west, south, east, north) is 180
+    degrees wide or more, else None. The map's rule (packbuilder/map/extent.py, extent_for): Alaska's
+    outline runs from -180 to 180, as its islands beyond the 180th meridian lie at longitudes of 172 to
+    180 east, so a box round it goes round the world; the table's bbox leaves those islands out
+    (packbuilder/states/README.md). The search part then keeps nothing outside that box, and its meta
+    bbox is that box. The table is read only then."""
+    if outline_bounds[2] - outline_bounds[0] < 180:
+        return None
+    try:
+        with open(table, encoding="utf-8") as f:
+            west, south, east, north = (float(v) for v in json.load(f)["states"][state]["bbox"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        sys.exit(f"state table {table}: no usable bbox for {state} ({type(exc).__name__}: {exc})")
+    return [west, south, east, north]
+
+
 # The weekly build (the packs repository) sets BEAMLINE_SNAPSHOT (YYMMDD) to the date of its extracts.
 _SNAP = os.environ.get("BEAMLINE_SNAPSHOT")
-if _SNAP:
-    if not (len(_SNAP) == 6 and _SNAP.isdigit()):
-        sys.exit(f"BEAMLINE_SNAPSHOT={_SNAP!r}: expected YYMMDD")
-    for _st in STATES.values():
-        _st["pbf"] = _st["pbf"].replace("-261114.", f"-{_SNAP}.")
+if _SNAP and not (len(_SNAP) == 6 and _SNAP.isdigit()):
+    sys.exit(f"BEAMLINE_SNAPSHOT={_SNAP!r}: expected YYMMDD")
+STATES = load_states(_SNAP or DEFAULT_SNAPSHOT)
 SCHEMA_VERSION = 1
 KIND_PLACE, KIND_STREET, KIND_POI = 1, 2, 3
 DIRECTIONAL_WORDS = {"north", "south", "east", "west", "northeast", "northwest", "southeast", "southwest"}
@@ -273,35 +306,63 @@ def parse_population(v) -> int:
         return 0
 
 
-def close_gaps(lines, max_gap_deg: float = 0.15):
-    """Join open boundary chains end to start (nearest endpoint first) and close the
-    ring. Returns a polygon, or None when a gap is wider than max_gap_deg."""
+# A boundary relation with member ways missing from the extract is rebuilt by joining the open chains of
+# its other ways with straight lines (close_gaps). A missing way lies wholly outside the outline the
+# state's extract was cut along (the Geofabrik .poly; both ends of a gap are nodes of missing ways), so
+# a straight line that closes a gap and has no part inside that outline moves the boundary only where
+# the extract holds nothing: such a line may have any length. A line through the inside of the outline
+# is allowed only as before: when at most 3 ways (or 5 % of them) are missing and it is no longer than
+# 0.15 degree (GAP_DEG). The cases it was measured on: Richmond County, Georgia, whose missing pieces of
+# the Savannah River close with lines of 0.74 and 0.91 km, and the coastal planning regions of
+# Connecticut, whose missing ways run along the state line in Long Island Sound and close with lines of
+# 17 to 41 km: every one of those lines lies wholly outside its state's outline. A gap is closed to the
+# nearest end of another chain that an allowed line reaches (the nearest end alone can be the wrong one:
+# Connecticut's own relation would close its offshore gap across the state). Each rebuild that needs a
+# line beyond the old limit is in the build log and meta.boundaries_rebuilt with every line's length. A
+# rebuilt boundary of a neighbouring state stays out of the pack as any other does: geo.admin_areas
+# keeps only the boundaries whose representative point lies in the state.
+GAP_DEG = 0.15
+
+
+def gap_deg(a, b) -> float:
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+
+
+def close_gaps(lines, allowed):
+    """Join open boundary chains end to start and close the ring: from the ring's end, a straight line
+    to the nearest end of another chain for which allowed(ring end, chain end) is true (none where the
+    ends meet), and last a line from the ring's end to its start. Returns (polygon, the lines added as
+    point pairs); the polygon is None when a gap has no line allowed."""
     import shapely
     merged = shapely.line_merge(shapely.union_all(lines))
     chains = [list(g.coords) for g in shapely.get_parts(merged) if not g.is_empty]
+    added = []
     if not chains:
-        return None
+        return None, added
     ring = chains.pop(0)
     while chains:
-        ex_, ey = ring[-1]
-        best, bd, rev = None, None, False
-        for i, c in enumerate(chains):
-            for r_, pt in ((False, c[0]), (True, c[-1])):
-                d = (pt[0] - ex_) ** 2 + (pt[1] - ey) ** 2
-                if bd is None or d < bd:
-                    best, bd, rev = i, d, r_
-        if bd ** 0.5 > max_gap_deg:
-            return None
-        c = chains.pop(best)
-        ring += list(reversed(c)) if rev else c
+        x, y = ring[-1]
+        ends = sorted(((pt[0] - x) ** 2 + (pt[1] - y) ** 2, i, rev)
+                      for i, c in enumerate(chains) for rev, pt in ((False, c[0]), (True, c[-1])))
+        for _, i, rev in ends:
+            c = chains[i][::-1] if rev else chains[i]
+            if c[0] == ring[-1] or allowed(ring[-1], c[0]):
+                break
+        else:
+            return None, added
+        chains.pop(i)
+        if c[0] != ring[-1]:
+            added.append((ring[-1], c[0]))
+        ring += c
     if len(ring) < 4:
-        return None
-    gap = ((ring[0][0] - ring[-1][0]) ** 2 + (ring[0][1] - ring[-1][1]) ** 2) ** 0.5
-    if gap > max_gap_deg:
-        return None
+        return None, added
+    if ring[0] != ring[-1]:
+        if not allowed(ring[-1], ring[0]):
+            return None, added
+        added.append((ring[-1], ring[0]))
     poly = shapely.make_valid(shapely.Polygon(ring + [ring[0]]))
     poly = shapely.union_all([g for g in shapely.get_parts(poly) if g.geom_type in ("Polygon", "MultiPolygon")])
-    return None if poly.is_empty else poly
+    return (None if poly.is_empty else poly), added
 
 
 ROUTE_KEY_RE = re.compile(r"^(us|pa) (\d+[a-z]?)$")
@@ -363,20 +424,37 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     assembled = {b["id"] for b in B if b["t"] == "r"}
     member_ways = ex.get("admin_member_ways", {})
     rebuilt, unrebuilt = [], []
+
+    @functools.cache
+    def cut_outline():
+        """The outline the state's extract was cut along, read when first needed."""
+        return geo.read_poly(path(cfg["poly"]))
+
     for arel in ex.get("admin_relations", []):
         if arel["id"] in assembled or not arel["tags"].get("name"):
             continue
         ids = [w for w, role in arel["ways"] if role in ("outer", "inner", "")]
         missing = [w for w in ids if w not in member_ways]
-        if ids and missing and len(missing) <= max(3, 0.05 * len(ids)):
-            # a few member ways lie outside the extract: join the open chains with
-            # straight segments (approximate; marked as such)
-            poly = close_gaps(shapely.from_wkb([member_ways[w] for w in ids if w in member_ways]))
+        if ids and missing:
+            # member ways lie outside the extract: join the open chains with straight lines
+            # (approximate; marked as such), the rule above close_gaps
+            few = len(missing) <= max(3, 0.05 * len(ids))
+
+            def allowed(a, b):
+                return (few and gap_deg(a, b) <= GAP_DEG) or geo.outside(cut_outline(), a, b)
+            present = shapely.from_wkb([member_ways[w] for w in ids if w in member_ways])
+            poly, added = close_gaps(present, allowed)
             if poly is not None:
                 B.append({"t": "r", "id": arel["id"], "tags": arel["tags"], "wkb": None, "rebuilt": True})
                 bgeoms.append(poly)
+                how = "gaps closed"
+                if not (few and all(gap_deg(a, b) <= GAP_DEG for a, b in added)):
+                    how += " by straight lines of " + ", ".join(
+                        f"{geo.haversine1(a[1], a[0], b[1], b[0]) / 1000:.2f} km"
+                        + (" outside the extract's outline" if geo.outside(cut_outline(), a, b) else "")
+                        for a, b in added)
                 rebuilt.append(f"r{arel['id']} {arel['tags'].get('name')} (level {arel['tags'].get('admin_level')}, "
-                               f"approximate: {len(missing)}/{len(ids)} member ways missing, gaps closed)")
+                               f"approximate: {len(missing)}/{len(ids)} member ways missing, {how})")
                 continue
         if not ids or missing:
             unrebuilt.append(f"r{arel['id']} {arel['tags'].get('name')} (level {arel['tags'].get('admin_level')}, "
@@ -396,9 +474,9 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     if bad.any():
         bgeoms[bad] = shapely.make_valid(bgeoms[bad])
     lap(f"boundaries rebuilt from member ways: {len(rebuilt)}; not rebuildable: {len(unrebuilt)}")
-    for x in rebuilt[:20]:
+    for x in rebuilt:   # every one: an approximate rebuild names the straight lines it added
         print("    rebuilt", x)
-    for x in unrebuilt[:20]:
+    for x in unrebuilt:
         print("    not rebuilt", x)
     state_poly = None
     for b, g in zip(B, bgeoms):
@@ -407,23 +485,40 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
             state_poly = g if state_poly is None else state_poly.union(g)
     state_src = "osm admin_level=4 boundary"
     if state_poly is None:
-        state_poly = geo.read_poly(path(cfg["poly"]))
+        state_poly = cut_outline()
         state_src = "Geofabrik .poly (state boundary relation not assembled)"
+    # An outline whose box runs round the world (Alaska): the search part keeps only what lies in the state
+    # table's bbox (table_box). The outline and every boundary that reaches beyond that box are cut to it,
+    # so each step below drops what lies beyond the box as it drops what lies outside the state; only the
+    # traffic lights, which are kept wherever they are in the extract, are cut to the box by themselves.
+    cover = table_box(state, state_poly.bounds)
+    if cover is not None:
+        whole_state, whole_bgeoms = state_poly, bgeoms.copy()
+        cover_poly = shapely.box(*cover)
+        state_poly = shapely.intersection(state_poly, cover_poly)
+        cut = ~shapely.covered_by(bgeoms, cover_poly)
+        bgeoms[cut] = shapely.intersection(bgeoms[cut], cover_poly)
+
+        def beyond_box(xs, ys) -> np.ndarray:
+            """True for each point outside the box that lies in the state's whole outline: kept before
+            the box was taken, left out now (counted for the build log)."""
+            xs, ys = np.asarray(xs, dtype=np.float64), np.asarray(ys, dtype=np.float64)
+            res = ~((xs >= cover[0]) & (xs <= cover[2]) & (ys >= cover[1]) & (ys <= cover[3]))
+            if res.any():
+                res[res] = shapely.contains_xy(whole_state, xs[res], ys[res])
+            return res
     shapely.prepare(state_poly)
 
-    def inside_state(g) -> bool:
-        return state_poly.contains(g.representative_point())
-
-    county_idx = [i for i, b in enumerate(B) if b["tags"].get("boundary") == "administrative"
-                  and b["tags"].get("admin_level") == "6" and b["tags"].get("name") and inside_state(bgeoms[i])]
-    muni_idx = [i for i, b in enumerate(B) if b["tags"].get("boundary") == "administrative"
-                and b["tags"].get("admin_level") == "8" and b["tags"].get("name") and inside_state(bgeoms[i])]
-    if not muni_idx:
-        muni_idx = [i for i, b in enumerate(B) if b["tags"].get("admin_level") == "7"
-                    and b["tags"].get("name") and inside_state(bgeoms[i])]
+    # either list may be empty: the District of Columbia has no county and no municipality
+    county_idx, muni_idx = geo.admin_areas(B, bgeoms, state_poly)
     county_polys = [bgeoms[i] for i in county_idx]
     muni_polys = [bgeoms[i] for i in muni_idx]
     lap(f"boundaries: {len(county_idx)} counties, {len(muni_idx)} municipalities ({state_src})")
+    if cover is not None:
+        areas = set(county_idx + muni_idx)
+        whole_counties, whole_munis = geo.admin_areas(B, whole_bgeoms, whole_state)
+        box_left = {"counties and municipalities": len(set(whole_counties + whole_munis) - areas)}
+        areas_cut = [B[i]["tags"]["name"] for i in sorted(areas) if cut[i]]
 
     def locate(lons, lats):
         lons = np.asarray(lons, dtype=np.float64)
@@ -431,6 +526,16 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         m = geo.assign_points(lons, lats, muni_polys)
         c = geo.assign_points(lons, lats, county_polys)
         return m, c
+
+    # A feature in no municipality and no county is kept when it lies in the state's outline (the
+    # District of Columbia has neither; Alaska's unorganized area has no county), with no municipality
+    # and no county and the state's abbreviation as its place; outside the outline it is dropped.
+    # The build statistic inside_state_no_county (<state>-build-stats.json, index -> counts) counts the
+    # features in no county AND no municipality: places = place nodes (kept before too; only their
+    # subtitle is new), streets and pois = the entries gained (pois after the de-duplication),
+    # address_points = address points, not entries (a ZIP entry that exists only because of them is
+    # not counted).
+    only_state = {"places": 0, "streets": 0, "pois": 0, "address_points": 0}
 
     # ---------------- entries: places ----------------
     entries = []      # dicts with keys of the entry table + extras
@@ -477,6 +582,8 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     plon = np.array([p["lon"] for p in P])
     plat = np.array([p["lat"] for p in P])
     pin_state = shapely.contains_xy(state_poly, plon, plat) if len(P) else np.array([], bool)
+    if cover is not None:
+        box_left["place nodes"] = int(beyond_box(plon, plat).sum())
     pm, pc = locate(plon, plat)
     place_by_muni_key = collections.defaultdict(list)
     for j, p in enumerate(P):
@@ -543,10 +650,13 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         where = ", ".join(x for x in (entries[meid - 1]["name"] if meid else None,
                                       entries[ceid - 1]["name"] if ceid else None) if x)
         label = {"neighbourhood": "Neighborhood"}.get(ptype, ptype.capitalize())   # US spelling (ranking.json us_spellings)
+        # in no municipality and no county (only in the state): the state's abbreviation alone
         eid = add_entry(kind=KIND_PLACE, name=t["name"], type=ptype, lat=p["lat"], lon=p["lon"],
                         importance=place_importance(ptype, pop), muni=meid, county=ceid,
                         alt=[t[a] for a in ("alt_name", "official_name", "short_name") if a in t],
-                        subtitle=f"{label} in {where}" if where else label)
+                        subtitle=f"{label} in {where}" if where else cfg["abbr"])
+        if not where:
+            only_state["places"] += 1
         place_rows.append((eid, f"{p['t']}{p['id']}", ptype, None, pop or None))
         if "bbox" in p:
             minx, miny, maxx, maxy = p["bbox"]
@@ -564,8 +674,16 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     acity = np.frombuffer(A["city"], dtype=np.int32) if len(A["city"]) else np.zeros(0, np.int32)
     apc = np.frombuffer(A["pc"], dtype=np.int32) if len(A["pc"]) else np.zeros(0, np.int32)
     am, ac = locate(alon, alat)
-    a_in = (am >= 0) | (ac >= 0)
+    a_only = geo.only_in_state(alon, alat, am, ac, state_poly)
+    a_in = (am >= 0) | (ac >= 0) | a_only
+    only_state["address_points"] = int(a_only.sum())
     lap(f"addresses located: {len(alon)} points, {int(a_in.sum())} inside the state")
+    if cover is not None:
+        a_left = beyond_box(alon, alat)
+        box_left["address points"] = int(a_left.sum())
+        # the ZIP entries lost: 3 located points or more with the points left out, fewer without them
+        had, has = (collections.Counter(apc[m & (apc > 0)].tolist()) for m in (a_in | a_left, a_in))
+        box_left["ZIP codes"] = sum(n >= 3 and has[code] < 3 for code, n in had.items())
 
     # ZIP places
     zip_eid = {}
@@ -632,9 +750,13 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     del coords
     vm, vc = locate(vx, vy)
     lap(f"road vertices located: {len(vx)}")
+    if cover is not None:   # the roads with a point left out
+        box_left["roads"] = len(np.unique(widx[beyond_box(vx, vy)]))
     nm = len(muni_polys) + 1
-    # locality code per vertex: municipality, else county (offset), else -1 (outside)
-    loc = np.where(vm >= 0, vm, np.where(vc >= 0, nm + vc, -1)).astype(np.int64)
+    # locality code per vertex (geo.locality_codes): municipality, else county (offset nm), else the
+    # code of "only in the state" (nm + number of counties), else -1 (outside the state: dropped)
+    loc, n_codes = geo.locality_codes(vm, vc, geo.only_in_state(vx, vy, vm, vc, state_poly),
+                                      len(muni_polys), len(county_polys))
     # segment lengths, attributed to the first vertex
     same = np.zeros(len(vx), bool)
     same[:-1] = widx[:-1] == widx[1:]
@@ -642,15 +764,7 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     if len(vx) > 1:
         d = geo.haversine_m(vy[:-1], vx[:-1], vy[1:], vx[1:])
         seglen[:-1] = np.where(same[:-1], d, 0.0)
-    keep = loc >= 0
-    kidx = np.flatnonzero(keep)
-    comp = widx[kidx].astype(np.int64) * (2 * nm + 2) + loc[kidx]
-    order = np.argsort(comp, kind="stable")
-    sidx = kidx[order]
-    scomp = comp[order]
-    bnd = np.flatnonzero(np.diff(scomp)) + 1
-    st_ = np.concatenate([[0], bnd])
-    en_ = np.concatenate([bnd, [len(scomp)]])
+    sidx, st_, en_ = geo.way_portions(widx, loc, n_codes)
     portions = []  # (way index, loc, minx, miny, maxx, maxy, length, midx, midy, runs)
     nv = len(vx)
     for s, e in zip(st_, en_):
@@ -672,7 +786,7 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
                 runs.append((i0, i1))
         portions.append((w, lc, float(vx[ii].min()), float(vy[ii].min()), float(vx[ii].max()),
                          float(vy[ii].max()), float(seglen[ii].sum()), float(vx[mid]), float(vy[mid]), runs))
-    del vm, vc, loc, widx, seglen, sidx, scomp
+    del vm, vc, loc, widx, seglen, sidx
     line_runs = []   # (street entry id, first vertex, last vertex) of vx/vy: the lines of the streets
     lap(f"road portions: {len(portions)}")
 
@@ -757,11 +871,14 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
                 ceid = entries[meid - 1]["county"] if meid else None
             else:
                 meid = None
-                ceid = county_eid.get(lc - nm)
+                ceid = county_eid.get(lc - nm)   # None for the code of "only in the state"
             importance = rc.get(best_hw, 0.1) + imp["road_length_bonus_per_log10_km"] * max(
                 0.0, math.log10(max(length, 1.0) / 1000.0) + 1)
             sub = ", ".join(x for x in (entries[meid - 1]["name"] if meid else None,
                                         entries[ceid - 1]["name"] if ceid else None) if x)
+            if not sub:   # in no municipality and no county: the state's abbreviation alone
+                sub = cfg["abbr"]
+                only_state["streets"] += 1
             alts.discard(name)
             eid = add_entry(kind=KIND_STREET, name=name, type=best_hw, lat=longest[8], lon=longest[7],
                             importance=round(min(1.0, importance), 4), muni=meid, county=ceid,
@@ -793,7 +910,12 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
 
     # ---------------- the traffic lights (signals.py) ----------------
     # (an extract made before them has none: the table stays empty)
-    signal_rows = sorted({(traffic_signals.cell(lat, lon), round(lat, 7), round(lon, 7)) for lon, lat in ex.get("signals", [])})
+    lights = ex.get("signals", [])
+    if cover is not None:
+        n_lights = len(lights)
+        lights = [(lon, lat) for lon, lat in lights if cover[0] <= lon <= cover[2] and cover[1] <= lat <= cover[3]]
+        box_left["traffic lights"] = n_lights - len(lights)
+    signal_rows = sorted({(traffic_signals.cell(lat, lon), round(lat, 7), round(lon, 7)) for lon, lat in lights})
     lap(f"signals: {len(signal_rows)} traffic lights")
 
     # ---------------- the lines of the streets (lines.py) ----------------
@@ -859,6 +981,9 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
     olon = np.array([p["lon"] for p in POI])
     olat = np.array([p["lat"] for p in POI])
     om, oc = locate(olon, olat)
+    o_only = geo.only_in_state(olon, olat, om, oc, state_poly)
+    if cover is not None:
+        box_left["POIs"] = int(beyond_box(olon, olat).sum())
     # dedupe: same name key + primary category within ~150 m (node and area of one place)
     seen_cell = {}
     brand_rows = {}
@@ -876,9 +1001,12 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         if b and w:
             wd_by_key[normalize.key(b)][w] += 1
     wd_by_key = {k: c.most_common(1)[0][0] for k, c in wd_by_key.items()}
-    for j, p in enumerate(POI):
-        if om[j] < 0 and oc[j] < 0:
-            continue
+    # the POIs in a municipality or a county first, in the extract's order, then those only in the state
+    # (the rest lie outside the state: dropped). So one kept only because it lies in the state never
+    # takes the place of its twin in a county (of two twins the first is kept) or an earlier brand id.
+    located = (om >= 0) | (oc >= 0)
+    for j in np.concatenate([np.flatnonzero(located), np.flatnonzero(o_only)]).tolist():
+        p = POI[j]
         t = p["tags"]
         cats = p["cats"]
         prim = rb.primary(cats)
@@ -930,7 +1058,8 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
             importance = max(importance, 0.9)
         hn, stt = t.get("addr:housenumber"), t.get("addr:street")
         city = first_value(t.get("addr:city"))
-        where = entries[meid - 1]["name"] if meid else (entries[ceid - 1]["name"] if ceid else "")
+        # in no municipality and no county: the state's abbreviation stands for the place
+        where = entries[meid - 1]["name"] if meid else (entries[ceid - 1]["name"] if ceid else cfg["abbr"])
         # display: first value of OSM ';' lists ('476;478' -> '476'); the poi table keeps the raw tags
         hn1, stt1 = first_value(hn), first_value(stt)
         if hn1 and stt1:
@@ -969,8 +1098,15 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         if pcode in zip_eid:
             ctx[eid][zip_eid[pcode]] = (5, 1.0)
         n_poi += 1
+        if meid is None and ceid is None:
+            only_state["pois"] += 1
     lap(f"pois: {n_poi} (dropped {n_dup} node/area duplicates; {n_in_park} natural places in "
         f"{len(PARKS)} named parks)")
+    if cover is not None:
+        print(f"    the state's outline runs round the world ({whole_state.bounds[2] - whole_state.bounds[0]:.1f} "
+              f"degrees wide): only what lies in the state table's bbox {cover} is kept; left out of the "
+              "outline: " + ", ".join(f"{n} {kind}" for kind, n in box_left.items())
+              + "; cut at the box: " + (", ".join(areas_cut) or "no county or municipality"))
 
     # ---------------- nearby populated places as extra context ----------------
     pop_types = {"city", "town", "village", "hamlet", "suburb", "neighbourhood", "quarter", "borough"}
@@ -1162,6 +1298,8 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
         db.executemany("INSERT INTO spell_del VALUES (?,?)", drows)
         db.executemany("INSERT INTO vocab_tri(rowid, word) VALUES (?,?)",
                        ((i, w) for i, w, c in vrows if len(w) >= p["trigram_fallback_from_chars"]))
+        # the state boundary's box, or the state table's bbox where that box runs round the world (table_box)
+        box_w, box_s, box_e, box_n = state_poly.bounds if cover is None else cover
         meta = {
             "schema_version": SCHEMA_VERSION, "state": cfg["abbr"], "state_name": cfg["name"],
             "osm_source": rel(path(cfg["pbf"])), "osm_timestamp": ex.get("timestamp") or "",
@@ -1171,9 +1309,9 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
             "normalize": "normalize.py + abbreviations.json",
             "license": "Map data (c) OpenStreetMap contributors, ODbL 1.0",
             "third_party_notices": rb.doc["attribution"] + "\n\n" + rb.doc["attribution_license"],
-            "bbox": ",".join(f"{v:.5f}" for v in (state_poly.bounds[1], state_poly.bounds[3],
-                                                    state_poly.bounds[0], state_poly.bounds[2])),
-            "bbox_order": "minlat,maxlat,minlon,maxlon (state boundary)",
+            "bbox": ",".join(f"{v:.5f}" for v in (box_s, box_n, box_w, box_e)),
+            "bbox_order": "minlat,maxlat,minlon,maxlon (state boundary)" if cover is None else
+                          "minlat,maxlat,minlon,maxlon (the state table's bbox: the state boundary's box runs round the world)",
             "poi_prefix_cell": "cell = (floor(lat*10)+900)*4000 + floor(lon*10)+1800; p3 = first 3 characters of name_key",
             "street_line": "1: lines.py (varint line count; per line varint point count, then zigzag varint lat and lon "
                            "steps of 1e-5 degree from the point before, the first from 0,0)",
@@ -1213,7 +1351,9 @@ def step_index(state: str, force: bool, fts_detail: str = "none", fts_prefix: st
               "brand_aliases": stored["brand_alias"], "category_terms": stored["category_term"],
               "poi_prefix_rows": stored["poi_prefix"], "streets_with_addr_key": n_addr_key,
               "zips": len(zip_eid), "counties": len(county_idx),
-              "municipalities": len(muni_idx), "boundaries_rebuilt": rebuilt, "boundaries_not_rebuilt": unrebuilt}
+              "municipalities": len(muni_idx), "boundaries_rebuilt": rebuilt, "boundaries_not_rebuilt": unrebuilt,
+              # features in no county and no municipality, by kind (what each number counts: at only_state)
+              "inside_state_no_county": only_state}
     info = {"seconds": round(time.time() - t0, 1), "peak_rss_mb": round(peak_rss_bytes() / 2**20),
             "counts": counts, "timings": timings, "output": rel(out), "output_bytes": os.path.getsize(out),
             "sqlite_version": sqlite3.sqlite_version, "addr_key": addr_key_info}

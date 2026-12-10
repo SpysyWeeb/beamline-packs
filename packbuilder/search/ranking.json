@@ -77,7 +77,9 @@
     "_doc_short_prefix": "1-3 characters: places by key prefix (partial index on places), POIs from poi_prefix in the grid cells around the anchor (ring 1 = 3x3 cells of 0.1 degree, ring 2 = 5x5, ...), stopping at the first ring with short_prefix_poi_min_hits, nearest short_prefix_poi_keep kept. coverage_margin_km: a position farther than this outside the pack's bounding box is flagged out_of_coverage, and a pure category query that finds nothing there returns nothing instead of name matches.",
     "context_place_types": ["city", "town", "borough", "township", "municipality", "village", "county", "zip", "suburb"],
     "max_query_chars": 256,
-    "_doc_max_query_chars": "Input cap (rule S5): the engine itself (query.py and the Kotlin engine alike) keeps only the first max_query_chars Unicode code points of the query text, before any other step; a longer text is searched as its cut."
+    "_doc_max_query_chars": "Input cap (rule S5): the engine itself (query.py and the Kotlin engine alike) keeps only the first max_query_chars Unicode code points of the query text, before any other step; a longer text is searched as its cut.",
+    "in_place_far_km": 6.0,
+    "_doc_in_place": "Result field in_place (0.1.43, S4): whether a row is in the place the words name. A municipality or county: the row's municipality or county is it. Another place (a town or village in a township, a hamlet, a neighbourhood, a ZIP): the row lies in the place's box, or the pack's context table links the row to it (weight > 0); not in it when the row is more than in_place_far_km from the box of every such place (the build's nearby-place radius); else not known (null)."
   },
   "addresses": {
     "_doc": "Join point to the addresses track database (data/addresses/pa-addresses.sqlite). query.py ATTACHes it read-only if it exists and looks up (street key, house number) once per distinct street key, then keeps the address point that lies in the matched street's bounding box (+ house_margin_deg). The key is street.addr_key in the search database, computed at BUILD time with the addresses track's own street_key() (abbreviated form: 'n main st'), so nothing of that track runs at query time. The engine refuses to attach when the addresses database's normalisation table version (version_table/version_key) differs from the one the search index was keyed with. Without the file, house numbers are not located.",
@@ -107,5 +109,19 @@
     "within_m": 60.0,
     "max_streets": 400,
     "house_within_m": 40.0
+  },
+  "plural_fold": {
+    "_doc": "Name matching (name_tier, fuzzy_tier and the FTS candidate query) also tries the query's words with every plural folded, as an alternative: 'donuts' finds 'Donut Connection', a row's tier being the better of the two (docs/next-round.md item 43); not when a candidate's name is exactly the typed words ('st marys' is Saint Marys, not a plural of Saint Mary). A word of min_length letters or more that does not end in one of keep_endings loses the first of endings it ends in (an ending with its own min_length only for words that long: 'fries' -> 'fry', 'pies' -> 'pie'). Category words keep their own folding (category_lookup).",
+    "min_length": 4,
+    "keep_endings": ["ss", "us", "is"],
+    "endings": [
+      {"from": "ies", "to": "y", "min_length": 5},
+      {"from": "sses", "to": "ss"},
+      {"from": "ches", "to": "ch"},
+      {"from": "shes", "to": "sh"},
+      {"from": "xes", "to": "x"},
+      {"from": "zes", "to": "z"},
+      {"from": "s", "to": ""}
+    ]
   }
 }

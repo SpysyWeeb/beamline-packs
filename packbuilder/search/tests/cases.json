@@ -356,6 +356,8 @@
   {"id": "ad-college-sc", "type": "address", "q": "200 e college ave", "at": "state_college", "expect": {"street": ["College Avenue", "East College Avenue", "West College Avenue"], "within_km": 5}},
   {"id": "ad-liberty-near", "type": "address", "q": "1000 liberty ave", "at": "pittsburgh", "expect": {"street": "Liberty Avenue", "within_km": 5}},
   {"id": "ad-peach-only", "type": "address", "q": "4319 peach st", "at": "erie", "expect": {"street": "Peach Street", "within_km": 10}},
+  {"id": "ad-town-zip-peach", "type": "address", "q": "123 peach st, erie, pa 16501", "at": "pittsburgh", "expect": {"street": "Peach Street", "in": "Erie"}, "note": "a ZIP after the town is part of the place (0.1.43, S2); the number is made up"},
+  {"id": "ad-town-zip-main", "type": "address", "q": "123 main st, erie, pa 16505", "at": "pittsburgh", "expect": {"street": "Main Street", "in": "Erie County"}, "note": "Erie itself has no Main Street: the county's are the nearest (S2); the number is made up"},
   {"id": "nat-beach-10", "type": "natural", "q": "Beach 10", "at": "erie", "expect": {"title_contains": "Beach 10", "kind": "poi", "within_km": 20}, "note": "next-round item 14: Presque Isle's beaches are natural=beach ('Beach 10 - Budny')"},
   {"id": "nat-beach-1", "type": "natural", "q": "Beach 1", "at": "erie", "expect": {"title_contains": "Beach no.1", "kind": "poi", "within_km": 20}, "note": "mapped as 'Beach no.1'; found as 'beach 1' (derived key). The leisure=park 'Beach 1' is near Lake Harmony, 400 km away"},
   {"id": "nat-beach-11", "type": "natural", "q": "beach 11", "at": "erie", "expect": {"title_contains": "Beach 11", "kind": "poi", "within_km": 20}},
@@ -374,6 +376,16 @@
   {"id": "x-at-sign", "type": "crossing", "q": "peach st @ w 26th", "at": "erie", "expect": {"title_contains": "Peach Street & West 26th Street", "within_km": 4}},
   {"id": "x-state-word", "type": "crossing", "q": "state st and 12th pa", "at": "erie", "expect": {"title_contains": "State Street & ", "within_km": 2}, "note": "a trailing state word is not part of the second street"},
   {"id": "x-near-me", "type": "crossing", "q": "peach st and w 26th st near me", "at": "erie", "expect": {"title_contains": "Peach Street & West 26th Street", "within_km": 4}},
-  {"id": "x-not-a-crossing", "type": "crossing", "q": "bed bath and beyond", "at": "pittsburgh", "expect": {"title_contains": "Bed Bath & Beyond"}, "note": "'and' inside a name is not a crossing"}
+  {"id": "x-not-a-crossing", "type": "crossing", "q": "bed bath and beyond", "at": "pittsburgh", "expect": {"title_contains": "Bed Bath & Beyond"}, "note": "'and' inside a name is not a crossing"},
+  {"id": "plu-hk-donuts", "type": "plural", "q": "h&k donuts", "at": "erie", "expect": {"title_contains": "H & K Donut", "within_km": 15}, "note": "the plural of the name's 'Donut' (docs/next-round.md item 43; ranking.json plural_fold)"},
+  {"id": "plu-ny-bagels", "type": "plural", "q": "new york bagels", "at": "erie", "expect": {"title_contains": "New York Bagel & Deli", "within_km": 15}, "note": "the plural of the name's 'Bagel' (plural_fold)"},
+  {"id": "plu-taco-bells", "type": "plural", "q": "taco bells", "at": "erie", "expect": {"title_contains": "Taco Bell", "within_km": 10}, "note": "the plural of a brand's name (plural_fold)"},
+  {"id": "ad-zip-west-chester", "type": "address", "q": "west chester, pa 19380", "at": "harrisburg", "expect": {"place": "West Chester"}, "note": "a town of two words before the ZIP is the town, not its last word (Chester; 0.1.43 review of S2)"},
+  {"id": "ad-zip-west-york", "type": "address", "q": "west york pa 17404", "at": "harrisburg", "expect": {"place": "West York"}, "note": "as ad-zip-west-chester (York)"},
+  {"id": "ad-zip-pitt", "type": "address", "q": "university of pittsburgh 15213", "at": "harrisburg", "expect": {"title_contains": "University of Pittsburgh", "within_km": 5, "of": "pittsburgh"}, "note": "a place's name that ends in a town, with its ZIP (0.1.43 review of S2)"},
+  {"id": "plu-typing-cars", "type": "plural", "q": "cars", "at": "pittsburgh", "expect": {"title_contains": "Carson", "within_km": 10}, "note": "a half-typed word is not folded into a shorter prefix ('car': Carnegie, Carroll; 0.1.43 review of S6)"},
+  {"id": "plu-typing-pets", "type": "plural", "q": "pets", "at": "pittsburgh", "expect": {"title_contains": "PetSmart", "within_km": 15}, "note": "as plu-typing-cars ('pet': Peters Township, Petrolia)"},
+  {"id": "in-village-breezewood", "type": "category", "q": "gas in breezewood", "at": "harrisburg", "expect": {"category": "fuel", "within_km": 3, "of_point": [39.999, -78.2404]}, "note": "a village in a township (in_place, 0.1.43 S4)"},
+  {"id": "in-town-hershey", "type": "category", "q": "coffee in hershey", "at": "harrisburg", "expect": {"category": "coffee", "within_km": 3, "of_point": [40.2855, -76.6506]}, "note": "a town in a township (in_place, 0.1.43 S4)"}
  ]
 }

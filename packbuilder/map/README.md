@@ -60,10 +60,18 @@ direction-dependent lane value against the OSM way it came from.
 `build_times.py LOG...` prints Planetiler's own per-stage wall and CPU times
 from build logs (used to measure the cost of the lane tags).
 
+The state is any key of the state table, `packbuilder/states/states.json` (the
+50 states and DC, keyed by the postal code in lower case). Its extract is
+`data/osm/<slug>-<snapshot>.osm.pbf` and Geofabrik's outline of the extract
+`data/osm/<slug>.poly`, where slug is Geofabrik's name for the state
+(`pennsylvania`, `district-of-columbia`) and the snapshot is `build_config.json`
+"snapshot" (the weekly build sets `BEAMLINE_SNAPSHOT`).
+
 `build_pack.py` checks the OSM extract against its `.md5` file (it stops at once
 if the file is missing; `--wait-minutes N` waits for a download in progress),
 writes the state's outline from the Census TIGER/Line 2026 state file
-(`census_clip.py`, `data/map/work/clip-v2/<state>.geojson`) and then runs two stages:
+(`census_clip.py`, `data/map/work/clip-v2/<state>.geojson`), works out the tile
+extent (below) and then runs two stages:
 
 1. **Planetiler** writes `data/map/work/raw-v2/<pack>.pmtiles`, clipped to that
    outline with no buffer, with 4 threads and a 4 GB Java heap
@@ -82,6 +90,46 @@ writes the state's outline from the Census TIGER/Line 2026 state file
 
 When the raw pack already exists, only stage 2 runs. `run_queue.py` runs a list
 of build commands one after another (never two Planetiler runs at once).
+
+### Tile extent and bounds
+
+Unless it is given `--bounds`, Planetiler makes tiles for the box in the
+extract's header and reads the water and land polygons for that box only; the
+cut to the Census outline comes afterwards. `build_pack.py` compares the box of
+the extract's `.poly` with the box of the outline (`extent.py`, `extent_for`).
+The `.poly` box lies inside the header box (equal to it for some states, smaller
+for most), so:
+
+- the `.poly` box holds the outline's box (Pennsylvania and most states): the
+  header box holds it too, nothing is added, and the Planetiler command is the
+  same as before;
+- the outline reaches past the `.poly` box: Planetiler gets the union of the two
+  boxes as its `--bounds`. Where the outline reaches past the header box as well
+  (Illinois by about 0.47 degrees of Lake Michigan, a few other states by a little
+  sea or less), this lets water and land reach the state line; where only the
+  `.poly` box falls short (Minnesota), the extent is not strictly needed and loses
+  nothing, since every extent holds the outline's box;
+- the `.poly` box is 180 degrees wide or more (Alaska's runs from -180 to 180):
+  Planetiler gets the outline's box, instead of making tiles for a band round the
+  world that the cut would throw away.
+
+That box is the tile extent only. It is recorded as `extent` in the build record;
+the pack's header bounds and centre, and so the `bounds` of the app's pack
+manifest, still come from the outline (stage 2). `--extent=W,S,E,N` sets the tile
+extent by hand. `--bounds=W,S,E,N` (with `--tag`) is something else: a sample
+area, whose box also stays the header bounds; the weekly build never passes it.
+
+### Alaska and the 180th meridian
+
+Alaska's westernmost Aleutian islands lie beyond the 180th meridian, and the
+Census file stores them with longitudes of 172 to 180 degrees east. A box round
+all of Alaska would go round the world. So `census_clip.py` leaves out the parts
+of an outline that lie wholly east of 0 degrees when the outline also has parts
+west of 0 (`extent.py`, `drop_parts_east_of_zero`; the state table's `bbox`
+follows the same rule). Of the 50 states and DC only Alaska has such parts: those
+islands are not in its map pack, and its bounds are about
+[-179.23, 51.18, -129.97, 71.44]. The rule is applied in one line of
+`census_clip.write_geojson`.
 
 ### The profile patch (`profile/beamline-profile.patch`)
 
@@ -154,12 +202,13 @@ direction) or serve the styles with `"encoding": "mlt"`.
 | File | What |
 |---|---|
 | `versions.json` | pinned versions and licences of the profile, patch, Planetiler, styles, assets, tools |
-| `build_config.json` | states, clip source, threads, heap, lane zoom, POI kinds to drop, build variants, finish-step settings |
+| `build_config.json` | default snapshot, clip source, threads, heap, lane zoom, POI kinds to drop, build variants, finish-step settings (the states come from `packbuilder/states/states.json`) |
+| `extent.py` | the state table read, the `.poly` box, the tile extent and the outline rule (standard library only; tests in `tests/`, `python3 -m unittest discover -s packbuilder/map/tests`) |
 | `fetch_sources.py` | auxiliary inputs (recorded in a manifest) and the SHA-256-pinned Census files |
 | `build_profile.py`, `profile/beamline-profile.patch` | compiles the patched Protomaps profile jar with the portable Maven |
-| `census_clip.py` | a state's TIGER/Line outline as GeoJSON for `--clip` |
+| `census_clip.py` | a state's TIGER/Line outline as GeoJSON for `--clip` (parts beyond the 180th meridian left out) |
 | `boundary_compare.py` | distance between the OSM state line in a pack and the TIGER/Line outline |
-| `build_pack.py` | runs Planetiler for one state and variant (measured by `measure.py`), then `finish_pack.py` |
+| `build_pack.py` | runs Planetiler for one state and variant (measured by `measure.py`) with the tile extent of `extent.py`, then `finish_pack.py` |
 | `finish_pack.py` | header bounds from the clip polygon, label text clean-up, optional layer removal |
 | `run_queue.py` | runs build commands one after another |
 | `build_times.py` | Planetiler's per-stage wall and CPU times from build logs |
