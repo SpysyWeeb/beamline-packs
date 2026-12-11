@@ -202,8 +202,8 @@ lines list them), with one entry point for the building (`build/weekly.py`):
    the releases, and its report says that nothing was sent to GitHub. Then `catalog.json` and
    `comma.json` are compared in shape with the published ones (`weekly.py compare-catalog`), leaving
    out the values that change every week (the serial and times, the packs' versions, the map day,
-   sizes and hashes). The folder's catalogs and the comparisons are kept with the run. A run that
-   stops after the routing job has no dry publish.
+   the road build, sizes and hashes). The folder's catalogs and the comparisons are kept with the
+   run. A run that stops after the routing job has no dry publish.
 
 **A state that fails keeps last week's pack.** A state that is not fetched, is left out of the
 routing graph, or whose build or checks fail is not published that week: its catalog entry, its
@@ -211,17 +211,19 @@ releases and its `comma.json` entry stay as they were, and the other states go o
 job fails only on its comma side still has its phone pack published, below.) The run then ends as
 failed, so it is seen, and its summary names the states and the reasons.
 
-What that means for a phone that holds two states, as the app (0.1.44) works: the routing packs of
-both must come from one road build. In a week in which one state kept last week's pack, the catalog
-names two road builds. A phone that holds both states cannot move either to the new week: the app
-downloads the new pack and then refuses it. Following its message (remove the other state, install,
-add it again) leaves the phone with only one state, because the other state's pack in the catalog is
-still the old build. A phone that adds a second state in that week gets the same refusal. It is
-cured when the kept state catches up, normally the next Monday. Even in a normal week a phone with
-two states cannot update them one after the other: the first update is refused after its download
-for the same reason, and the way through is to remove one state, update the other and add the first
-again. With Pennsylvania alone published this cannot show yet; it is why an app item, "update all my
-states in one step", is chosen for the app (not built yet).
+What that means for a phone that holds two states: the routing packs of all its states must come
+from one road build, which each `catalog.json` entry names (`graph_build`; an entry published before
+that key existed has none until its state is built again, and the app then reads it from the pack's
+manifest). From 0.1.45 the app updates the states on a phone together, in one step, so in a normal
+week they all move to the new road build at once. In a week in which one state kept last week's
+pack, the catalog names two road builds: a phone that holds that state and another one is offered no
+update, and the app says which state the update is waiting for. Adding a state whose road build is
+newer than the phone's states updates those states in the same step. A state that is itself on an
+older road build than the phone's states, or whose road build the catalog does not yet have for
+every state on the phone, cannot be added that week, and the app says so. It is cured when the kept
+state catches up, normally the next Monday. Versions before 0.1.45 update one state at a time: on
+them a phone with two states moves to a new road build only by removing one state, updating the
+other and adding the first again.
 
 **The comma side never holds back the phone's packs.** Every comma step (Mapd's setup, the three
 comma files, their check, `comma.json`) is kept apart: when one fails, the state's phone pack and its

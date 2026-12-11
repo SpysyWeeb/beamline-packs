@@ -285,6 +285,9 @@ def build_release(src: Source, out: Path, versions: set[int], published: set[str
                      "sha256": hashlib.sha256(src.manifest_bytes).hexdigest()},
         "parts": parts,
     }
+    road_build = m["parts"].get("routing", {}).get("graph_build")
+    if isinstance(road_build, str) and road_build:
+        entry["graph_build"] = road_build
     return entry
 
 

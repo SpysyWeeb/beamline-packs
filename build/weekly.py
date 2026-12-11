@@ -79,9 +79,9 @@ publish  What gather decided, in phases: every file checked again; a complete dr
 seed-local DIR  A folder for a dry publish --local: the catalogs in --before (data/out/before) copied to
          DIR/catalog/ and an empty release folder for every build they name. DIR: empty or absent, in data/.
 compare-catalog OLD NEW  Two catalog.json (or two comma.json) compared in shape, without the values that
-         change every week (versions, sizes, hashes, serials, days, each only where it has its kind; entries
-         matched by id, parts by name; a lower serial counts): one line and exit 0 when the same,
-         else each difference on a line of its own and exit 1; exit 2 when a file cannot be read.
+         change every week (versions, days, road builds, sizes, hashes, serials, each only where it has its
+         kind; entries matched by id, parts by name; a lower serial counts): one line and exit 0 when the
+         same, else each difference on a line of its own and exit 1; exit 2 when a file cannot be read.
 
 A local build: run, then gather --results data/out/results --packs data/out/site --planned '["pa"]'
 --local DIR, then publish --local DIR --store DIR (also for several states: list them all in --planned).
@@ -3587,14 +3587,15 @@ def cmd_seed_local(a) -> None:
 
 
 # The values that change every week, each replaced by a mark of its kind only when it has that kind: at the
-# top the catalog's serial and time; inside an entry of "packs" its version, days, sizes and hashes. Nothing
-# else (the engines' pinned sizes and hashes included) is left out of the comparison.
+# top the catalog's serial and time; inside an entry of "packs" its version, days, road build, sizes and hashes.
+# Nothing else (the engines' pinned sizes and hashes included) is left out of the comparison.
 WEEKLY_TOP = {"serial": (lambda v: is_int(v) and re.fullmatch(r"[0-9]{14}", str(v)), "<serial>"),
               "generated_utc": (lambda v: isinstance(v, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:"
                                                                               r"[0-9]{2}:[0-9]{2}Z", v), "<time>")}
 WEEKLY_IN_PACKS = {"pack_version": (lambda v: is_int(v) and re.fullmatch(r"[0-9]{12}", str(v)), "<version>"),
                    "osm_snapshot": (lambda v: isinstance(v, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", v), "<day>"),
                    "source_date": (lambda v: isinstance(v, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", v), "<day>"),
+                   "graph_build": (lambda v: isinstance(v, str) and bool(v.strip()), "<build>"),
                    "bytes": (lambda v: is_int(v) and v >= 0, "<bytes>"),
                    "sha256": (lambda v: isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v), "<sha256>")}
 KEYED_LISTS = {"packs": "id", "parts": "name"}   # matched by this key, their order compared on its own
@@ -3676,7 +3677,7 @@ def cmd_compare_catalog(a) -> None:
         diffs.append(f".serial: {new_serial} in NEW is below {old_serial} in OLD")
     if not diffs:
         print(f"same shape: {Path(a.old).name} and {Path(a.new).name} differ at most in their weekly values (serial, "
-              f"time, versions, days, sizes, hashes)")
+              f"time, versions, days, road builds, sizes, hashes)")
         return
     print("\n".join(diffs))
     raise SystemExit(1)

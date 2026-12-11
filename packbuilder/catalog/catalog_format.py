@@ -19,6 +19,7 @@ ENCODINGS = ("identity", "gzip")
 CATALOG_MAX_BYTES = 2 * 1024 * 1024
 MAX_FILE_BYTES = 8 * 1024 ** 3 - 1
 MAX_NAME, MAX_CREDIT, MAX_LICENCE_NAME, MAX_LICENCE_URL, MAX_NOTICE, MAX_GENERATED_UTC = 64, 300, 100, 200, 300, 32
+MAX_GRAPH_BUILD = 128
 
 PATH_RULE = re.compile(r"^(\.\./)?[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$")
 PACK_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -142,6 +143,9 @@ def _entry(e: dict, min_version: int, max_version: int, max_file_bytes: int) -> 
         broken("osm_snapshot")
     if not (isinstance(e.get("credit"), str) and len(e["credit"]) <= MAX_CREDIT):
         broken("credit")
+    if "graph_build" in e and not (isinstance(e["graph_build"], str) and e["graph_build"].strip()
+                                   and len(e["graph_build"]) <= MAX_GRAPH_BUILD):
+        broken("graph_build")
     b = e.get("bounds")
     if not (isinstance(b, list) and len(b) == 4 and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in b)
             and -180 <= b[0] < b[2] <= 180 and -90 <= b[1] < b[3] <= 90):
