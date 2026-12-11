@@ -261,6 +261,9 @@ def manifest_agrees(m: dict, entry: dict, parts: list) -> bool:
     if "pack_version" in m and m["pack_version"] != entry["pack_version"]:
         return False
     mp = m.get("parts") or {}
+    routing = mp.get("routing") or {}
+    if "graph_build" in entry and "graph_build" in routing and routing["graph_build"] != entry["graph_build"]:
+        return False
     for p in parts:
         q = mp.get(p["name"]) or {}
         if q.get("file") != p["file"] or q.get("bytes") != p["bytes"] or str(q.get("sha256", "")).lower() != p["sha256"]:

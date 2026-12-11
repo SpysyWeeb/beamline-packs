@@ -1,6 +1,6 @@
 {
   "_comment": "Settings of the weekly build (build/weekly.py). 'states' is the one list to change: add \"oh\" to build and publish Ohio too (its routing then joins Pennsylvania's in one graph, as the app needs for two states on one phone). Any state of the state table packbuilder/states/states.json can be named; a state's name and Geofabrik folder come from that table.",
-  "states": ["pa"],
+  "states": ["pa", "oh"],
   "_state_info_comment": "Only what a state has of its own; a state not named here gets addresses_steps_default and search_cases_default, and the search check takes its points from the pack itself (check_inputs.py --derive).",
   "state_info": {
     "pa": {"addresses_steps": ["download", "nad", "extra", "osm", "tiger", "build"],
